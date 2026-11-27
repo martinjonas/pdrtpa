@@ -17,7 +17,7 @@ namespace
 {
 
 constexpr const char* help_content =
-    "Usage: pdrtpa [-v | --verbose] [-d | --debug] <input.aig>";
+    "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] <input.aig>";
 
 std::string format_witness( const transition_system& sys, const verifier::result_t& counterexample )
 {
@@ -83,6 +83,7 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
     auto verbosity = verbosity_level::silent;
     auto input_path = std::optional< std::string >{};
     auto seed_string = std::optional< std::string >{};
+    auto options = verifier_options{};
 
     for ( int i = 1; i < argc; ++i )
     {
@@ -97,6 +98,14 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             else if ( arg == "-d" || arg == "--debug" )
             {
                 verbosity = verbosity_level::debug;
+            }
+            else if ( arg == "--no-lift" )
+            {
+                options.lift_middle_points = false;
+            }
+            else if ( arg == "--no-cache" )
+            {
+                options.cache = false;
             }
             else if ( arg.starts_with( "-s" ) )
             {
@@ -167,8 +176,10 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
     logger::log_line_loud( "Running..." );
     logger::log_debug( "\n" );
 
-    auto engine = verifier{ store, simplified_system, seed };
+    auto engine = verifier{ store, simplified_system, seed, options };
     const auto result = engine.run();
+
+    engine.log_stats();
 
     logger::log_debug( "\n" );
     logger::log_line_loud( "Finished" );

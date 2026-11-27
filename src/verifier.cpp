@@ -228,17 +228,96 @@ std::optional< cex_handle > verifier::get_error_cex()
     return {};
 }
 
-// Returns true if a counterexample is found. Main loop then knows that
-// the counterexample is rooted in starting_po.
+// Returns true if a counterexample is found, i.e. if there is a path of length
+// at most 2^level from the concrete state s of the obligation to some state in
+// its target cube t. In that case, the entry of the obligation records the
+// concrete state reached in t together with the path. Main loop then knows
+// that the counterexample is rooted in starting_po.
 bool verifier::solve_obligation( const proof_obligation& po )
+{
+    if ( _options.cache && lookup_reachability( po ) )
+        return true;
+
+    if ( !solve_obligation_impl( po ) )
+        return false;
+
+    if ( _options.cache )
+        record_reachability( po );
+
+    return true;
+}
+
+// Try to answer the obligation (s, t, level) by a cached fact "s reaches r in
+// <= 2^k steps" with r in t and k <= level.
+bool verifier::lookup_reachability( const proof_obligation& po )
+{
+    const auto it = _reach_cache.find( get_s( po ).literals() );
+
+    if ( it == _reach_cache.end() )
+        return false;
+
+    const auto& t = get_t( po );
+    const auto found = std::ranges::find_if( it->second, [ & ]( const reach_fact& fact )
+    {
+        return fact.level <= po.level() && t.subsumes( fact.reached );
+    } );
+
+    if ( found == it->second.end() )
+        return false;
+
+    ++_stats.cache_hits;
+
+    auto& entry = _cexes.get( po.handle() );
+    entry.reached = found->reached;
+    entry.path = found->path;
+
+    return true;
+}
+
+void verifier::record_reachability( const proof_obligation& po )
+{
+    const auto& entry = _cexes.get( po.handle() );
+
+    assert( entry.reached.has_value() );
+    assert( entry.path );
+
+    if ( *entry.reached == entry.s_state_vars )
+        return;
+
+    auto& facts = _reach_cache[ entry.s_state_vars.literals() ];
+
+    for ( auto& fact : facts )
+    {
+        if ( fact.reached == *entry.reached )
+        {
+            if ( po.level() < fact.level )
+            {
+                fact.level = po.level();
+                fact.path = entry.path;
+            }
+
+            return;
+        }
+    }
+
+    ++_stats.cache_facts;
+    facts.push_back( { *entry.reached, po.level(), entry.path } );
+}
+
+bool verifier::solve_obligation_impl( const proof_obligation& po )
 {
     assert( 0 <= po.level() && po.level() <= depth() );
 
     // We need to first check if s /\ TF[ 0 ] /\ t' is satisfiable,
     // where TF[ 0 ] = id \/ T.
 
-    if ( get_s( po ).literals() == get_t( po ).literals() )
+    if ( get_t( po ).subsumes( get_s( po ) ) )
+    {
+        auto& entry = _cexes.get( po.handle() );
+        entry.reached = entry.s_state_vars;
+        entry.path = std::make_shared< const witness_node >();
         return true;
+    }
 
     if ( has_concrete_edge( po ) )
         return true;
@@ -256,22 +335,8 @@ bool verifier::solve_obligation( const proof_obligation& po )
         if ( has_path_of_length_two( po ) )
             return true;
     }
-    else
-    {
-        // s /\ TF[ k - 1 ]( X, X° ) /\ TF[ k - 1 ]( X°, X' ) /\ t'
-
-        auto pair = split_obligation( po );
-
-        while ( pair.has_value() )
-        {
-            const auto& [ left, right ] = *pair;
-
-            if ( solve_obligation( left ) && solve_obligation( right ) )
-                return true;
-
-            pair = split_obligation( po );
-        }
-    }
+    else if ( has_split_path( po ) )
+        return true;
 
     auto [ c_vec, d_vec, block_at ] =
         generalize_blocked_arrow( get_s( po ).literals(), get_t( po ).literals(), po.level() );
@@ -329,8 +394,12 @@ bool verifier::has_concrete_edge( const proof_obligation& po )
 
     if ( has_edge( get_s( po ).literals(), get_t( po ).literals() ) )
     {
-        assert( !get_inputs( po ).has_value() );
-        _cexes.get( po.handle() ).input_vars = cube{ get_solver_for( 0 ).get_model( _system->input_vars() ), is_sorted };
+        auto& entry = _cexes.get( po.handle() );
+        auto& slv = get_solver_for( 0 );
+
+        entry.reached = cube{ unprime( slv.get_model( _system->next_state_vars() ) ), is_sorted };
+        entry.path = std::make_shared< const witness_node >(
+            witness_node{ {}, {}, cube{ slv.get_model( _system->input_vars() ), is_sorted } } );
 
         return true;
     }
@@ -338,77 +407,142 @@ bool verifier::has_concrete_edge( const proof_obligation& po )
     return false;
 }
 
-auto verifier::split_path( const proof_obligation& po )
-    -> std::optional< std::pair< cex_handle, cex_handle > >
-{
-    assert( is_state_cube( get_s( po ).literals() ) );
-    assert( is_state_cube( get_t( po ).literals() ) );
-    assert( po.level() >= 1 && po.level() <= depth() ); // Level 0 cannot be split.
-
-    if ( has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level() ) )
-    {
-        auto u = cube{ uncircle( get_solver_for( po.level() ).get_model( _middle_state_vars ) ), is_sorted };
-
-        assert( is_state_cube( u.literals() ) );
-
-        auto left_inputs = std::optional< cube >{};
-        auto right_inputs = std::optional< cube >{};
-
-        if ( po.level() == 1 )
-        {
-            auto get_inputs = [ & ]( variable_range original_range )
-            {
-                return cube{ shift_literals( original_range, _system->input_vars(),
-                    get_solver_for( po.level() ).get_model( original_range ) ), is_sorted };
-            };
-
-            left_inputs = get_inputs( _left_input_vars );
-            right_inputs = get_inputs( _right_input_vars );
-
-            assert( is_input_cube( left_inputs->literals() ) );
-            assert( is_input_cube( right_inputs->literals() ) );
-        }
-
-        // Cubes are copied here, but we tried a version with cubes stored in
-        // a pool and benchmarked runtimes were basically identical at the cost
-        // of more convoluted code.
-
-        const auto left = _cexes.make( get_s( po ), u, std::move( left_inputs ) );
-        const auto right = _cexes.make( std::move( u ), get_t( po ), std::move( right_inputs ) );
-
-        _cexes.get( po.handle() ).left = left;
-        _cexes.get( po.handle() ).right = right;
-
-        return std::pair{ left, right };
-    }
-
-    return {};
-}
-
+// Is
+//   s /\ T( X, Y1, X° ) /\ T( X°, Y2, X' ) /\ t'
+// satisfiable? If so, record the two steps of the path in the obligation.
 bool verifier::has_path_of_length_two( const proof_obligation& po )
 {
     assert( is_state_cube( get_s( po ).literals() ) );
     assert( is_state_cube( get_t( po ).literals() ) );
     assert( po.level() == 1 );
 
-    return split_path( po ).has_value();
+    if ( !has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level() ) )
+        return false;
+
+    auto& slv = get_solver_for( po.level() );
+
+    auto u = cube{ uncircle( slv.get_model( _middle_state_vars ) ), is_sorted };
+    auto reached = cube{ unprime( slv.get_model( _system->next_state_vars() ) ), is_sorted };
+
+    auto get_inputs = [ & ]( variable_range original_range )
+    {
+        return cube{ shift_literals( original_range, _system->input_vars(),
+            slv.get_model( original_range ) ), is_sorted };
+    };
+
+    auto left_inputs = get_inputs( _left_input_vars );
+    auto right_inputs = get_inputs( _right_input_vars );
+
+    assert( is_state_cube( u.literals() ) );
+    assert( is_input_cube( left_inputs.literals() ) );
+    assert( is_input_cube( right_inputs.literals() ) );
+
+    auto& entry = _cexes.get( po.handle() );
+
+    entry.reached = std::move( reached );
+    entry.path = std::make_shared< const witness_node >( witness_node{
+        std::make_shared< const witness_node >( witness_node{ {}, {}, std::move( left_inputs ) } ),
+        std::make_shared< const witness_node >( witness_node{ {}, {}, std::move( right_inputs ) } ),
+        {} } );
+
+    return true;
 }
 
-auto verifier::split_obligation( const proof_obligation& po )
-    -> std::optional< std::pair< proof_obligation, proof_obligation > >
+// For an obligation at level >= 2, repeatedly find a middle point u (or a
+// cube of them), solve the left obligation (s, u) and then the right
+// obligation from the state actually reached by the left one to t. Returns
+// true if a path is found. Otherwise, the last SAT call was has_middle_point
+// for the obligation and it returned false.
+bool verifier::has_split_path( const proof_obligation& po )
 {
     assert( is_state_cube( get_s( po ).literals() ) );
     assert( is_state_cube( get_t( po ).literals() ) );
-    assert( po.level() >= 2 && po.level() <= depth() ); // Levels 0 and 1 are checked separately
+    assert( po.level() >= 2 && po.level() <= depth() );
 
-    return split_path( po ).transform( [ & ]( const std::pair< cex_handle, cex_handle >& split )
+    while ( has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level() ) )
     {
-        return std::pair
+        auto u = uncircle( get_solver_for( po.level() ).get_model( _middle_state_vars ) );
+
+        if ( _options.lift_middle_points )
+            u = lift_middle_point( u, get_s( po ), get_t( po ), po.level() );
+
+        assert( is_state_cube( u ) );
+
+        // Cubes are copied here, but we tried a version with cubes stored in
+        // a pool and benchmarked runtimes were basically identical at the cost
+        // of more convoluted code.
+
+        const auto left = _cexes.make( get_s( po ), cube{ std::move( u ), is_sorted } );
+
+        if ( !solve_obligation( { left, po.level() - 1 } ) )
+            continue;
+
+        assert( _cexes.get( left ).reached.has_value() );
+
+        auto mid = *_cexes.get( left ).reached;
+        const auto right = _cexes.make( std::move( mid ), get_t( po ) );
+
+        if ( !solve_obligation( { right, po.level() - 1 } ) )
+            continue;
+
+        assert( _cexes.get( right ).reached.has_value() );
+
+        auto reached = *_cexes.get( right ).reached;
+        auto path = std::make_shared< const witness_node >(
+            witness_node{ _cexes.get( left ).path, _cexes.get( right ).path, {} } );
+        auto& entry = _cexes.get( po.handle() );
+
+        entry.reached = std::move( reached );
+        entry.path = std::move( path );
+
+        return true;
+    }
+
+    return false;
+}
+
+// Given a middle point u of
+//   s /\ TF[ level - 1 ]( X, X° ) /\ TF[ level - 1 ]( X°, X' ) /\ t',
+// return a subcube U of u such that no state in U is excluded as a middle
+// point by an arrow alone, i.e. U conflicts with every d such that some arrow
+// (c, d) at level >= level - 1 has s in c, and with every c such that some
+// such arrow has t entirely in d. The cube is found greedily, without SAT
+// calls. It is a heuristic: the obligation semantics do not require all
+// states in U to be valid middle points.
+std::vector< literal > verifier::lift_middle_point( std::span< const literal > u, const cube& s, const cube& t,
+                                                    int level ) const
+{
+    assert( 2 <= level && level <= depth() );
+
+    auto lifted = std::vector< literal >{};
+
+    const auto avoid = [ & ]( std::span< const literal > forbidden )
+    {
+        if ( find_conflict_sorted( lifted, forbidden ).has_value() )
+            return;
+
+        const auto conflict = find_conflict_sorted( u, forbidden );
+
+        // u is a middle point, hence it avoids all the forbidden cubes.
+        assert( conflict.has_value() );
+
+        if ( conflict.has_value() )
+            insert_sorted( lifted, *conflict );
+    };
+
+    for ( int j = level - 1; j <= depth(); ++j )
+    {
+        for ( const auto& [ c, d ] : _trace_blocked_arrows[ j ] )
         {
-            proof_obligation{ split.first, po.level() - 1 },
-            proof_obligation{ split.second, po.level() - 1 }
-        };
-    } );
+            if ( c.subsumes( s ) )
+                avoid( d.literals() );
+
+            if ( d.subsumes( t ) )
+                avoid( c.literals() );
+        }
+    }
+
+    return lifted;
 }
 
 auto verifier::generalize_blocked_arrow( std::span< const literal > s, std::span< const literal > t, int level )
@@ -600,33 +734,45 @@ std::vector< std::vector< literal > > verifier::build_counterexample( cex_handle
 {
     auto inputs = std::vector< std::vector< literal > >{};
 
-    std::function< void( std::optional< cex_handle > ) > visit = [ & ]( std::optional< cex_handle > handle )
+    const auto add_row = [ & ]( const cube& in )
     {
-        if ( !handle.has_value() )
-            return;
+        auto row = std::vector< literal >{};
+        row.reserve( _system->input_vars().size() );
 
-        const auto cex = _cexes.get( *handle );
+        // If a variable doesn't appear in any literal, its value is not
+        // important, so we might as well just make it false.
+        for ( const auto var : _system->input_vars() )
+            row.push_back( in.find( var ).value_or( literal{ var, false } ) );
 
-        visit( cex.left );
-        visit( cex.right );
-
-        if ( cex.input_vars.has_value() )
-        {
-            auto row = std::vector< literal >{};
-            row.reserve( _system->input_vars().size() );
-
-            // If a variable doesn't appear in any literal, its value is not
-            // important, so we might as well just make it false.
-            for ( const auto in : _system->input_vars() )
-                row.push_back( cex.input_vars->find( in ).value_or( literal{ in, false } ) );
-
-            inputs.emplace_back( std::move( row ) );
-        }
+        inputs.emplace_back( std::move( row ) );
     };
 
-    visit( root );
+    std::function< void( const witness_node* ) > visit = [ & ]( const witness_node* node )
+    {
+        if ( node == nullptr )
+            return;
+
+        visit( node->left.get() );
+        visit( node->right.get() );
+
+        if ( node->inputs.has_value() )
+            add_row( *node->inputs );
+    };
+
+    const auto& entry = _cexes.get( root );
+
+    assert( entry.path );
+    visit( entry.path.get() );
+
+    if ( entry.input_vars.has_value() )
+        add_row( *entry.input_vars );
 
     return inputs;
+}
+
+void verifier::log_stats() const
+{
+    logger::log_line_loud( "Reachability cache: {} facts, {} hits", _stats.cache_facts, _stats.cache_hits );
 }
 
 // Returns true if the system has been proven safe by finding an invariant.
@@ -673,6 +819,9 @@ void verifier::log_trace_content() const
         line += std::format( " {}", _trace_blocked_arrows[ i ].size() );
 
     logger::log_line_loud( "{}", line );
+
+    if ( _options.cache )
+        log_stats();
 }
 
 // Returns true if cube contains only state variables. Used for assertions

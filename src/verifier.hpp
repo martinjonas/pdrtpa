@@ -7,16 +7,31 @@
 #include <optional>
 #include <random>
 #include <tuple>
+#include <map>
+#include <memory>
 
 using cex_handle = std::size_t;
 
+// A witness of a path, i.e. the sequence of inputs given by an in-order
+// traversal of the tree. Subtrees are shared between obligations (and the
+// reachability cache), hence the shared pointers.
+struct witness_node
+{
+    std::shared_ptr< const witness_node > left;
+    std::shared_ptr< const witness_node > right;
+    std::optional< cube > inputs;
+};
+
+// A (potential) path segment from a concrete state s to some state in the
+// target cube t. Once the segment is proven to exist, reached holds the
+// concrete state in t at which the path ends and path holds its witness.
 struct cex_entry
 {
     cube s_state_vars;
     cube t_state_vars; // Unprimed!
-    std::optional< cube > input_vars;
-    std::optional< cex_handle > left;
-    std::optional< cex_handle > right;
+    std::optional< cube > input_vars; // Only used by the root (inputs of the error formula)
+    std::optional< cube > reached = {};
+    std::shared_ptr< const witness_node > path = {};
 };
 
 class cex_pool
@@ -62,6 +77,18 @@ public:
     [[nodiscard]] cex_handle handle() const { return _handle; }
 };
 
+struct verifier_options
+{
+    // Lift middle points of obligations at levels >= 2 from full states to
+    // cubes of states that no single blocked arrow excludes as middle points
+    // (a heuristic, see lift_middle_point).
+    bool lift_middle_points = true;
+
+    // Remember all proven facts "s reaches r in <= 2^k steps" and answer
+    // obligations (s, t, level) from them when r is in t and k <= level.
+    bool cache = true;
+};
+
 class verifier
 {
 public:
@@ -69,6 +96,7 @@ public:
 
 private:
     variable_store* _store;
+    verifier_options _options;
     std::default_random_engine _random;
 
     // We need to solve the following types of formulae:
@@ -112,6 +140,23 @@ private:
     std::vector< std::vector< std::pair< cube, cube > > > _trace_blocked_arrows;
     std::vector< literal > _trace_activators;
     cex_pool _cexes;
+
+    // Reachability facts, keyed by the (concrete) source state. Such facts
+    // are concrete and therefore remain valid forever.
+    struct reach_fact
+    {
+        cube reached;
+        int level;
+        std::shared_ptr< const witness_node > path;
+    };
+
+    std::map< std::vector< literal >, std::vector< reach_fact > > _reach_cache;
+
+    struct
+    {
+        long cache_hits = 0;
+        long cache_facts = 0;
+    } _stats;
 
     [[nodiscard]] int depth() const
     {
@@ -256,14 +301,18 @@ private:
 
     std::optional< cex_handle > get_error_cex();
     bool solve_obligation( const proof_obligation& po );
+    bool solve_obligation_impl( const proof_obligation& po );
+    bool lookup_reachability( const proof_obligation& po );
+    void record_reachability( const proof_obligation& po );
 
     bool has_edge( std::span< const literal > c, std::span< const literal > d );
     bool has_middle_point( std::span< const literal > c, std::span< const literal > d, int level );
 
     bool has_concrete_edge( const proof_obligation& po );
-    std::optional< std::pair< cex_handle, cex_handle > > split_path( const proof_obligation& po );
     bool has_path_of_length_two( const proof_obligation& po );
-    std::optional< std::pair< proof_obligation, proof_obligation > > split_obligation( const proof_obligation& po );
+    bool has_split_path( const proof_obligation& po );
+
+    std::vector< literal > lift_middle_point( std::span< const literal > u, const cube& s, const cube& t, int level ) const;
 
     auto generalize_blocked_arrow( std::span< const literal > s, std::span< const literal > t, int level )
         -> std::tuple< std::vector< literal >, std::vector< literal >, int >;
@@ -281,8 +330,10 @@ private:
     [[nodiscard]] [[maybe_unused]] bool is_input_cube( std::span< const literal > literals ) const;
 
 public:
-    explicit verifier( variable_store& store, const transition_system& system, unsigned int seed ) :
+    explicit verifier( variable_store& store, const transition_system& system, unsigned int seed,
+                       verifier_options options = {} ) :
         _store{ &store },
+        _options{ options },
         _random{ seed },
         _system{ &system },
         _init_cube{ system.init().as_cube() },
@@ -303,4 +354,6 @@ public:
     ~verifier() = default;
 
     [[nodiscard]] result_t run();
+
+    void log_stats() const;
 };
