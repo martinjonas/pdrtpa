@@ -44,6 +44,8 @@ add_library(pdrtpa-lib STATIC
         src/simplifier.hpp
         src/slicer.cpp
         src/slicer.hpp
+        src/signals.cpp
+        src/signals.hpp
 )
 
 target_link_libraries(pdrtpa-lib PUBLIC aiger)

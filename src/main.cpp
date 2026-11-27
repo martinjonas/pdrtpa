@@ -17,7 +17,7 @@ namespace
 {
 
 constexpr const char* help_content =
-    "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] [--no-slice] [--slice-min=<clauses>] <input.aig>";
+    "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] [--no-slice] [--slice-min=<clauses>] [--signals] <input.aig>";
 
 std::string format_witness( const transition_system& sys, const verifier::result_t& counterexample )
 {
@@ -106,6 +106,10 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             else if ( arg == "--no-cache" )
             {
                 options.cache = false;
+            }
+            else if ( arg == "--signals" )
+            {
+                options.signals = true;
             }
             else if ( arg == "--no-slice" )
             {

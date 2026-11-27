@@ -66,10 +66,60 @@ Subsumption stays syntactic over c ∪ d ∪ p.
 2. HWMCC'14: no symbols, hence no words and no change (check for no
    regression).
 
-## Known limitation and possible extension
+## Status and findings (first implementation, `--signals`)
 
-Same-word signals express monotonicity (x' ≥ x) but not relations between
-different words, e.g. x' − x = y' − y, which the LRA interpolants of TPA find
-on these benchmarks. A second phase could add internal signals of small
-arithmetic circuits: delta words D_x = x' − x (a subtractor) with prefix
-equalities across delta words, P_i(D_x, D_y).
+Implemented as described: signals of (X, X'), (X, X°) and (X°, X') in the
+solvers and slices, relational arrows (c, d, p), identity checks, exact
+lifting regions and propagation. In addition, generalization tries to
+replace all bits of a word in c and d by the word's signals at once ("word
+abstraction"), since cores rarely contain signals on their own (signals are
+implied by the bits).
+
+On s_split_01, relational arrows appear on all levels. Almost all of them
+use only bitwise equalities (prefixes are rarely kept) and state carry
+facts of counters: within 2^k steps, bit i cannot change (or cannot go
+0 → 1, since a reset can clear bits) while the next less significant bit
+i + 1 stays the same. Note that x' ≥ x itself is *not* a valid frame lemma
+(frames over-approximate reachability from all states, and from the
+unreachable x = 2^n − 1 one step wraps to 0), but it is not needed.
+
+Equalities of two bits suffice to express these facts, and facts about
+*adjacent* bits imply the others by chaining, so a linear number of arrows
+suffices per level (and guard combination). Generalization, however, picks
+arbitrary pairs (54 % of the learned two-equality arrows were not adjacent).
+Word abstraction therefore first tries adjacent candidates, direction-free
+({¬e_i, e_{i+1}}) and directional (bit i's literals from s and t plus
+e_{i+1}), before replacing the whole word by its signals.
+
+Even so, only a few arrows per level become relational. A relational
+candidate at level k is checked against TF[k − 1] ∘ TF[k − 1], which proves
+it only if level k − 1 already contains the corresponding facts for the same
+bits; relational facts are learned on demand, so lower levels usually lack
+them.
+
+**Template instantiation** addresses this: when a relational arrow is
+blocked, the same pattern (bits and equality signals of a word) is tried at
+all other positions of the word at the same level, and the shifted arrows
+that pass the usual checks are blocked too. Results (60 s, seed 1; all
+counterexamples validated by aigsim):
+
+| set (instances)   | defaults | `--signals` | + adjacent | + templates |
+|-------------------|----------|-------------|------------|-------------|
+| multiphase (52)   | 18       | 20          | 21         | 20          |
+| motivation (64)   | 10       | 11          | 9          | **51**      |
+
+On motivation, the counterexamples found are 3 to 1011 steps long (median
+499), found in 2.5 s (median). Complete families of carry facts make the
+higher levels precise enough to find such deep counterexamples. Safe
+instances are still not proven: s_split_01 (and the other multiphase
+programs) need relations *between* words, e.g. "y' − y is the part of
+x' − x above 5000", which facts about the bits of a single word cannot
+express.
+
+## Next steps
+
+1. **Difference words** for relations between different words, e.g.
+   x' − x = y' − y (found by the LRA interpolants of TPA on these
+   benchmarks): internal signals of a subtractor, D = (x' − x) mod 2^n, with
+   equalities across difference words. Pairwise bit equalities within one
+   word cannot express such relations.

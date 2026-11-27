@@ -6,6 +6,7 @@ add_executable(test
         transition_system.cpp
         aiger_builder.cpp
         verifier.cpp
+        signals.cpp
 )
 
 target_link_libraries(test PRIVATE Catch2::Catch2WithMain)

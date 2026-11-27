@@ -117,21 +117,56 @@ void verifier::initialize()
     _answering[ 0 ] = &_one_step_solver;
     _answering[ 1 ] = &_two_steps_solver;
 
+    auto signal_defs = cnf_formula{}; // Of the pair ( X, X' )
+
+    if ( _options.signals && !_system->words().empty() )
+    {
+        _signals = relational_signals{ _system->words() };
+        _sig_xx = _store->make_range( _signals.size() );
+        _sig_xm = _store->make_range( _signals.size() );
+        _sig_mx = _store->make_range( _signals.size() );
+
+        const auto same = []( variable v ){ return v; };
+        const auto next = [ this ]( variable v ){ return _system->next_state_vars().nth( _system->state_vars().offset( v ) ); };
+        const auto middle = [ this ]( variable v ){ return _middle_state_vars.nth( _system->state_vars().offset( v ) ); };
+
+        signal_defs = _signals.define( _sig_xx, same, next );
+
+        for ( int w = 0; w < static_cast< int >( _signals.words().size() ); ++w )
+            for ( int i = 0; i < static_cast< int >( _signals.words()[ w ].bits.size() ); ++i )
+                _bit_position.emplace( _signals.words()[ w ].bits[ i ].id(), std::pair{ w, i } );
+
+        _error_solver.assert_formula( signal_defs );
+        _one_step_solver.assert_formula( signal_defs );
+        _two_steps_solver.assert_formula( signal_defs );
+        _consecution_solver.assert_formula( signal_defs );
+        _consecution_solver.assert_formula( _signals.define( _sig_xm, same, middle ) );
+        _consecution_solver.assert_formula( _signals.define( _sig_mx, middle, next ) );
+    }
+
     const auto trans_clauses = static_cast< std::size_t >(
         std::ranges::count( _system->trans().literals(), literal::separator ) );
 
     if ( _options.slice && _options.structured_trans != nullptr && trans_clauses >= _options.slice_min_clauses )
     {
         constexpr std::size_t max_cached = 4096;
-        constexpr int top = std::numeric_limits< int >::max();
+        // Signals of ( X, X' ) are defined in terms of X and X', and among
+        // themselves in the order of their indices.
+        constexpr int top = 1 << 30;
         constexpr int middle = 1 << 29;
 
         // Gates are numbered so that their inputs come first (the Aiger
         // builder follows the order of the reencoded Aiger file).
         const auto& trans = *_options.structured_trans;
 
-        _edge_slicer = std::make_unique< cone_slicer >( trans, [ this ]( variable v )
+        auto edge = trans;
+        edge.append( signal_defs );
+
+        _edge_slicer = std::make_unique< cone_slicer >( edge, [ this ]( variable v )
         {
+            if ( _sig_xx.contains( v ) )
+                return top + 1 + _sig_xx.offset( v );
+
             switch ( _system->get_var_info( v ).first )
             {
                 case var_type::auxiliary: return v.id();
@@ -144,9 +179,12 @@ void verifier::initialize()
         // are below X°, which is below the gates of the right copy.
         auto two_steps = trans.map( [ & ]( literal l ){ return make_left_trans( l ); } );
         two_steps.append( trans.map( [ & ]( literal l ){ return make_right_trans( l ); } ) );
+        two_steps.append( signal_defs );
 
         _two_step_slicer = std::make_unique< cone_slicer >( std::move( two_steps ), [ this ]( variable v )
         {
+            if ( _sig_xx.contains( v ) )
+                return top + 1 + _sig_xx.offset( v );
             if ( _middle_state_vars.contains( v ) )
                 return middle;
             if ( _right_aux_vars.contains( v ) )
@@ -387,29 +425,160 @@ bool verifier::solve_obligation_impl( const proof_obligation& po )
     else if ( has_split_path( po ) )
         return true;
 
-    auto [ c_vec, d_vec, block_at ] =
-        generalize_blocked_arrow( get_s( po ).literals(), get_t( po ).literals(), po.level() );
+    const auto p_full = signal_values( get_s( po ).literals(), get_t( po ).literals() );
+    auto [ c_vec, d_vec, p_vec, block_at ] =
+        generalize_blocked_arrow( get_s( po ).literals(), get_t( po ).literals(), p_full, po.level() );
 
     auto c = cube{ std::move( c_vec ), is_sorted };
     auto d = cube{ std::move( d_vec ), is_sorted };
+    auto p = cube{ std::move( p_vec ), is_sorted };
 
     logger::log_line_debug( "{}: c = {}", po.level(), c.to_string() );
     logger::log_line_debug( "{}  d = {}", std::string( std::to_string( po.level() ).size(), ' '), d.to_string() );
 
-    block_arrow_at( std::move( c ), std::move( d ), block_at );
+    if ( !p.literals().empty() )
+    {
+        auto names = std::string{};
+
+        for ( const auto lit : p.literals() )
+            names += std::format( "{}{}{}", names.empty() ? "" : " ∧ ", lit.positive() ? "" : "¬",
+                                  _signals.name( _sig_xx.offset( lit.var() ) ) );
+
+        logger::log_line_debug( "{}  p = {}", std::string( std::to_string( po.level() ).size(), ' '), names );
+    }
+
+    if ( !p.literals().empty() )
+    {
+        const auto tc = c;
+        const auto td = d;
+        const auto tp = p;
+
+        block_arrow_at( std::move( c ), std::move( d ), std::move( p ), block_at );
+        instantiate_templates( tc, td, tp, block_at );
+    }
+    else
+        block_arrow_at( std::move( c ), std::move( d ), std::move( p ), block_at );
 
     return false;
+}
+
+// Shift the bits of the word in the cube by delta positions. Returns nothing
+// if a bit would leave the word.
+std::optional< std::vector< literal > > verifier::shift_bits( std::span< const literal > lits, int word,
+                                                              int delta ) const
+{
+    auto result = std::vector< literal >{};
+    const auto& bits = _signals.words()[ word ].bits;
+
+    for ( const auto lit : lits )
+    {
+        const auto it = _bit_position.find( lit.var().id() );
+
+        if ( it == _bit_position.end() || it->second.first != word )
+        {
+            result.push_back( lit );
+            continue;
+        }
+
+        const auto position = it->second.second + delta;
+
+        if ( position < 0 || position >= static_cast< int >( bits.size() ) )
+            return {};
+
+        result.emplace_back( bits[ position ], lit.positive() );
+    }
+
+    std::ranges::sort( result, cube_literal_lt );
+    return result;
+}
+
+// Shift the equality signals of the word by delta positions. Returns nothing
+// if a signal would leave the word or the cube contains a prefix signal of
+// the word (whose meaning would change).
+std::optional< std::vector< literal > > verifier::shift_signals( std::span< const literal > lits, int word,
+                                                                 int delta ) const
+{
+    auto result = std::vector< literal >{};
+    const auto size = static_cast< int >( _signals.words()[ word ].bits.size() );
+
+    for ( const auto lit : lits )
+    {
+        const auto& sig = _signals.get( _sig_xx.offset( lit.var() ) );
+
+        if ( sig.word != word )
+        {
+            result.push_back( lit );
+            continue;
+        }
+
+        if ( sig.type != relational_signals::kind::equality )
+            return {};
+
+        const auto position = sig.position + delta;
+
+        if ( position < 0 || position >= size )
+            return {};
+
+        result.emplace_back( _sig_xx.nth( _signals.equality_index( word, position ) ), lit.positive() );
+    }
+
+    std::ranges::sort( result, cube_literal_lt );
+    return result;
+}
+
+// A relational arrow often states a fact that holds for other positions of
+// its word as well (e.g. carries of a counter). Facts at a level can only be
+// proven when the level below contains the corresponding facts for the same
+// bits, which are otherwise learned on demand. So try the arrow shifted to
+// all other positions of each word it mentions, and block those that hold.
+void verifier::instantiate_templates( const cube& c, const cube& d, const cube& p, int level )
+{
+    for ( int w = 0; w < static_cast< int >( _signals.words().size() ); ++w )
+    {
+        const auto mentions = std::ranges::any_of( p.literals(), [ & ]( literal lit )
+        {
+            return _signals.get( _sig_xx.offset( lit.var() ) ).word == w;
+        } );
+
+        if ( !mentions )
+            continue;
+
+        const auto size = static_cast< int >( _signals.words()[ w ].bits.size() );
+
+        for ( int delta = -size + 1; delta < size; ++delta )
+        {
+            if ( delta == 0 )
+                continue;
+
+            const auto new_c = shift_bits( c.literals(), w, delta );
+            const auto new_d = shift_bits( d.literals(), w, delta );
+            const auto new_p = shift_signals( p.literals(), w, delta );
+
+            if ( !new_c || !new_d || !new_p )
+                continue;
+
+            ++_stats.templates_tried;
+
+            if ( !excludes_identity( *new_c, *new_d, *new_p ) || has_edge( *new_c, *new_d, *new_p ) ||
+                 has_middle_point( *new_c, *new_d, level, *new_p ) )
+                continue;
+
+            ++_stats.templates_blocked;
+            block_arrow_at( cube{ *new_c, is_sorted }, cube{ *new_d, is_sorted }, cube{ *new_p, is_sorted }, level );
+        }
+    }
 }
 
 // Is
 //   c /\ T( X, Y, X' ) /\ d'
 // satisfiable?
-bool verifier::has_edge( std::span< const literal > c, std::span< const literal > d, bool need_model )
+bool verifier::has_edge( std::span< const literal > c, std::span< const literal > d, std::span< const literal > p,
+                         bool need_model )
 {
     assert( is_state_cube( c ) );
     assert( is_state_cube( d ) );
 
-    if ( !need_model && _edge_slicer && sliced_query( *_edge_slicer, 0, c, d ) )
+    if ( !need_model && _edge_slicer && sliced_query( *_edge_slicer, 0, c, d, p ) )
         return _last_sliced_result;
 
     ++_stats.full_queries;
@@ -420,6 +589,7 @@ bool verifier::has_edge( std::span< const literal > c, std::span< const literal 
            .query()
            .assume( c )
            .assume( prime( d ) )
+           .assume( p )
            .is_sat();
 }
 
@@ -428,13 +598,16 @@ bool verifier::has_edge( std::span< const literal > c, std::span< const literal 
 // sliced; otherwise the result is in _last_sliced_result and the slice is
 // recorded as the answering solver for the given role.
 bool verifier::sliced_query( cone_slicer& slicer, int role, std::span< const literal > c,
-                             std::span< const literal > d )
+                             std::span< const literal > d, std::span< const literal > p )
 {
     auto roots = std::vector< variable >{};
-    roots.reserve( d.size() );
+    roots.reserve( d.size() + p.size() );
 
     for ( const auto lit : d )
         roots.push_back( prime( lit ).var() );
+
+    for ( const auto lit : p )
+        roots.push_back( lit.var() );
 
     auto* sl = slicer.get( roots );
 
@@ -452,13 +625,16 @@ bool verifier::sliced_query( cone_slicer& slicer, int role, std::span< const lit
     for ( const auto lit : d )
         builder.assume( *sl->to_local( prime( lit ) ) );
 
+    for ( const auto lit : p )
+        builder.assume( *sl->to_local( lit ) );
+
     _last_sliced_result = builder.is_sat();
 
 #ifndef NDEBUG
     {
         // The slice must answer exactly as the full relation would.
         auto& full = role == 0 ? _one_step_solver : _two_steps_solver;
-        [[maybe_unused]] const bool expected = full.query().assume( c ).assume( prime( d ) ).is_sat();
+        [[maybe_unused]] const bool expected = full.query().assume( c ).assume( prime( d ) ).assume( p ).is_sat();
         assert( expected == _last_sliced_result );
     }
 #endif
@@ -537,7 +713,7 @@ witness verifier::last_witness( int level )
 //   c /\ TF[ level - 1 ]( X, X° ) /\ TF[ level - 1 ]( X°, X' ) /\ d'
 // satisfiable?
 bool verifier::has_middle_point( std::span< const literal > c, std::span< const literal > d, int level,
-                                 bool need_model )
+                                 std::span< const literal > p, bool need_model )
 {
     assert( is_state_cube( c ) );
     assert( is_state_cube( d ) );
@@ -545,7 +721,7 @@ bool verifier::has_middle_point( std::span< const literal > c, std::span< const 
 
     if ( level == 1 )
     {
-        if ( !need_model && _two_step_slicer && sliced_query( *_two_step_slicer, 1, c, d ) )
+        if ( !need_model && _two_step_slicer && sliced_query( *_two_step_slicer, 1, c, d, p ) )
             return _last_sliced_result;
 
         ++_stats.full_queries;
@@ -556,7 +732,8 @@ bool verifier::has_middle_point( std::span< const literal > c, std::span< const 
     auto builder = get_solver_for( level ).query();
 
     builder.assume( c )
-           .assume( prime( d ) );
+           .assume( prime( d ) )
+           .assume( p );
 
     if ( level > 1 )
         builder.assume( activators_from( level - 1 ) );
@@ -572,7 +749,7 @@ bool verifier::has_concrete_edge( const proof_obligation& po )
     // Most of these queries are unsatisfiable, so answer them on the slice
     // first and only ask the full solver when a model is needed.
     if ( has_edge( get_s( po ).literals(), get_t( po ).literals() ) &&
-         has_edge( get_s( po ).literals(), get_t( po ).literals(), true ) )
+         has_edge( get_s( po ).literals(), get_t( po ).literals(), {}, true ) )
     {
         auto& entry = _cexes.get( po.handle() );
         auto& slv = get_solver_for( 0 );
@@ -596,7 +773,11 @@ bool verifier::has_path_of_length_two( const proof_obligation& po )
     assert( is_state_cube( get_t( po ).literals() ) );
     assert( po.level() == 1 );
 
-    if ( !has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level(), true ) )
+    // Signal values are implied by s and t, but assuming them lets cores
+    // (and hence blocked arrows) use them.
+    const auto p_full = signal_values( get_s( po ).literals(), get_t( po ).literals() );
+
+    if ( !has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level(), p_full, true ) )
         return false;
 
     auto& slv = get_solver_for( po.level() );
@@ -639,7 +820,9 @@ bool verifier::has_split_path( const proof_obligation& po )
     assert( is_state_cube( get_t( po ).literals() ) );
     assert( po.level() >= 2 && po.level() <= depth() );
 
-    while ( has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level() ) )
+    const auto p_full = signal_values( get_s( po ).literals(), get_t( po ).literals() );
+
+    while ( has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level(), p_full ) )
     {
         auto u = uncircle( get_solver_for( po.level() ).get_model( _middle_state_vars ) );
 
@@ -694,88 +877,314 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
 {
     assert( 2 <= level && level <= depth() );
 
+    const auto value_of = []( std::span< const literal > cube, variable var ) -> std::optional< bool >
+    {
+        const auto it = std::ranges::lower_bound( cube, literal{ var, false }, cube_literal_lt );
+
+        if ( it == cube.end() || it->var() != var )
+            return {};
+
+        return it->positive();
+    };
+
+    const auto has = [ & ]( std::span< const literal > cube, literal lit )
+    {
+        return value_of( cube, lit.var() ) == lit.positive();
+    };
+
     auto lifted = std::vector< literal >{};
 
-    const auto avoid = [ & ]( std::span< const literal > forbidden )
+    // The middle points excluded by one arrow, as a conjunction of literals
+    // and of disjunctions of literals (over the state variables of u).
+    auto literals = std::vector< literal >{};
+    auto disjunctions = std::vector< std::vector< literal > >{};
+
+    // Translate signal literals to conditions on u such that the signals
+    // hold for u and *every* state of the other cube (which might be
+    // partial). Returns false if no u satisfies them (the arrow then
+    // excludes no middle point). For example, a positive equality on a bit
+    // the other cube does not fix fails for some of its states, while a
+    // negative prefix holds for all of them iff u differs from the other
+    // cube on some bit of the prefix which the cube fixes. Being exact
+    // matters: the region must contain every state from which the arrow
+    // blocks the whole other cube, otherwise a state reached by a left half
+    // whose right half was just blocked could be reached again forever.
+    const auto add_signal_conditions = [ & ]( std::span< const literal > p, std::span< const literal > other )
     {
-        if ( find_conflict_sorted( lifted, forbidden ).has_value() )
-            return;
+        for ( const auto lit : p )
+        {
+            const auto& sig = _signals.get( _sig_xx.offset( lit.var() ) );
+            const auto& bits = _signals.words()[ sig.word ].bits;
 
-        const auto conflict = find_conflict_sorted( u, forbidden );
+            if ( sig.type == relational_signals::kind::equality )
+            {
+                const auto v = value_of( other, bits[ sig.position ] );
 
-        // u is a middle point, hence it avoids all the forbidden cubes.
-        assert( conflict.has_value() );
+                if ( !v.has_value() )
+                    return false;
 
-        if ( conflict.has_value() )
-            insert_sorted( lifted, *conflict );
+                literals.emplace_back( bits[ sig.position ], *v == lit.positive() );
+                continue;
+            }
+
+            if ( lit.positive() )
+            {
+                for ( int i = 0; i <= sig.position; ++i )
+                {
+                    const auto v = value_of( other, bits[ i ] );
+
+                    if ( !v.has_value() )
+                        return false;
+
+                    literals.emplace_back( bits[ i ], *v );
+                }
+
+                continue;
+            }
+
+            auto disjunction = std::vector< literal >{};
+
+            for ( int i = 0; i <= sig.position; ++i )
+                if ( const auto v = value_of( other, bits[ i ] ); v.has_value() )
+                    disjunction.emplace_back( bits[ i ], !*v );
+
+            if ( disjunction.empty() )
+                return false;
+
+            disjunctions.push_back( std::move( disjunction ) );
+        }
+
+        return true;
+    };
+
+    const auto avoid = [ & ]
+    {
+        // Already avoided by the lifted cube?
+        for ( const auto lit : literals )
+            if ( has( lifted, !lit ) )
+                return;
+
+        for ( const auto& disjunction : disjunctions )
+            if ( std::ranges::all_of( disjunction, [ & ]( literal l ){ return has( lifted, !l ); } ) )
+                return;
+
+        // Otherwise use a conjunct that u falsifies, preferring literals.
+        for ( const auto lit : literals )
+        {
+            if ( has( u, !lit ) )
+            {
+                insert_sorted( lifted, !lit );
+                return;
+            }
+        }
+
+        for ( const auto& disjunction : disjunctions )
+        {
+            if ( std::ranges::all_of( disjunction, [ & ]( literal l ){ return has( u, !l ); } ) )
+            {
+                for ( const auto l : disjunction )
+                    insert_sorted( lifted, !l );
+                return;
+            }
+        }
+
+        // u is a middle point, so it avoids the region.
+        assert( false && "Middle point inside an excluded region" );
     };
 
     for ( int j = level - 1; j <= depth(); ++j )
     {
-        for ( const auto& [ c, d ] : _trace_blocked_arrows[ j ] )
+        for ( const auto& a : _trace_blocked_arrows[ j ] )
         {
-            if ( c.subsumes( s ) )
-                avoid( d.literals() );
+            if ( a.c.subsumes( s ) )
+            {
+                literals.assign( a.d.literals().begin(), a.d.literals().end() );
+                disjunctions.clear();
 
-            if ( d.subsumes( t ) )
-                avoid( c.literals() );
+                if ( add_signal_conditions( a.p.literals(), s.literals() ) )
+                    avoid();
+            }
+
+            if ( a.d.subsumes( t ) )
+            {
+                literals.assign( a.c.literals().begin(), a.c.literals().end() );
+                disjunctions.clear();
+
+                if ( add_signal_conditions( a.p.literals(), t.literals() ) )
+                    avoid();
+            }
         }
     }
 
     return lifted;
 }
 
-auto verifier::generalize_blocked_arrow( std::span< const literal > s, std::span< const literal > t, int level )
-    -> std::tuple< std::vector< literal >, std::vector< literal >, int >
+auto verifier::generalize_blocked_arrow( std::span< const literal > s, std::span< const literal > t,
+                                         std::span< const literal > p_full, int level )
+    -> std::tuple< std::vector< literal >, std::vector< literal >, std::vector< literal >, int >
 {
     assert( 1 <= level && level <= depth() );
     assert( is_state_cube( s ) );
     assert( is_state_cube( t ) );
-    // CONTRACT: The previous SAT call was has_middle_point and it
-    //           returned false.
+    // CONTRACT: The previous SAT call was has_middle_point (with the
+    //           signals p_full) and it returned false.
 
-    auto [ c, d, block_at ] = generalize_from_core( s, t, level );
+    auto [ c, d, p, block_at ] = generalize_from_core( s, t, p_full, level );
+
+    // Try to replace the bits of each word in c and d by the word's signals:
+    // cores rarely contain signals, since they are implied by the bits.
+    for ( int w = 0; w < static_cast< int >( _signals.words().size() ); ++w )
+    {
+        const auto& bits = _signals.words()[ w ].bits;
+        const auto on_word = [ & ]( literal lit ){ return std::ranges::find( bits, lit.var() ) != bits.end(); };
+        const auto signal_on_word = [ & ]( literal lit ){ return _signals.get( _sig_xx.offset( lit.var() ) ).word == w; };
+
+        if ( std::ranges::none_of( c, on_word ) && std::ranges::none_of( d, on_word ) )
+            continue;
+
+        auto new_c = c;
+        auto new_d = d;
+
+        std::erase_if( new_c, on_word );
+        std::erase_if( new_d, on_word );
+
+        const auto blocks = [ & ]( const std::vector< literal >& new_p )
+        {
+            return excludes_identity( new_c, new_d, new_p ) && !has_edge( new_c, new_d, new_p ) &&
+                   !has_middle_point( new_c, new_d, level, new_p );
+        };
+
+        // The value of the equality of the bit at the position in p_full.
+        const auto equal_at = [ & ]( int position ) -> std::optional< bool >
+        {
+            const auto var = _sig_xx.nth( _signals.equality_index( w, position ) );
+            const auto it = std::ranges::lower_bound( p_full, literal{ var, false }, cube_literal_lt );
+
+            if ( it == p_full.end() || it->var() != var )
+                return {};
+
+            return it->positive();
+        };
+
+        // First, facts about adjacent bits, "bit i changes while the next
+        // less significant bit i + 1 does not". For counters, these imply the
+        // facts about non-adjacent bits by chaining, so a linear number of
+        // them suffices, while arbitrary pairs would need a quadratic one.
+        auto abstracted = false;
+        auto base_p = p;
+        std::erase_if( base_p, signal_on_word );
+
+        for ( int i = 0; i + 1 < static_cast< int >( bits.size() ) && !abstracted; ++i )
+        {
+            if ( equal_at( i ) != false || equal_at( i + 1 ) != true )
+                continue;
+
+            const auto next_equal = literal{ _sig_xx.nth( _signals.equality_index( w, i + 1 ) ), true };
+
+            // Direction-free: bit i changes, bit i + 1 does not.
+            auto new_p = base_p;
+            insert_sorted( new_p, literal{ _sig_xx.nth( _signals.equality_index( w, i ) ), false } );
+            insert_sorted( new_p, next_equal );
+
+            if ( blocks( new_p ) )
+            {
+                ++_stats.adjacent_abstractions;
+                std::tie( c, d, p, block_at ) = generalize_from_core( new_c, new_d, new_p, level );
+                abstracted = true;
+                break;
+            }
+
+            // Directional: bit i changes from its value in s to its value
+            // in t, bit i + 1 does not (e.g. a counter can set a bit only
+            // by a carry, but a reset can clear it).
+            const auto from = std::ranges::find_if( s, [ & ]( literal l ){ return l.var() == bits[ i ]; } );
+            const auto to = std::ranges::find_if( t, [ & ]( literal l ){ return l.var() == bits[ i ]; } );
+
+            if ( from == s.end() || to == t.end() )
+                continue;
+
+            auto dir_c = new_c;
+            auto dir_d = new_d;
+            insert_sorted( dir_c, *from );
+            insert_sorted( dir_d, *to );
+
+            auto dir_p = base_p;
+            insert_sorted( dir_p, next_equal );
+
+            if ( excludes_identity( dir_c, dir_d, dir_p ) && !has_edge( dir_c, dir_d, dir_p ) &&
+                 !has_middle_point( dir_c, dir_d, level, dir_p ) )
+            {
+                ++_stats.adjacent_abstractions;
+                std::tie( c, d, p, block_at ) = generalize_from_core( dir_c, dir_d, dir_p, level );
+                abstracted = true;
+            }
+        }
+
+        if ( abstracted )
+            continue;
+
+        // Otherwise, all the signals of the word.
+        auto new_p = p;
+
+        for ( const auto lit : p_full )
+            if ( signal_on_word( lit ) )
+                insert_sorted( new_p, lit );
+
+        if ( blocks( new_p ) )
+        {
+            ++_stats.word_abstractions;
+            std::tie( c, d, p, block_at ) = generalize_from_core( new_c, new_d, new_p, level );
+        }
+    }
 
     auto original_c = c;
     auto original_d = d;
+    auto original_p = p;
 
     std::ranges::shuffle( original_c, _random );
     std::ranges::shuffle( original_d, _random );
+    std::ranges::shuffle( original_p, _random );
 
     const auto try_drop = [ & ]( std::vector< literal >& drop_from, literal lit )
     {
         if ( const auto erased = std::erase( drop_from, lit ); erased == 0 )
             return;
 
-        if ( intersects_sorted( c, d ) || has_edge( c, d ) || has_middle_point( c, d, level ) )
+        if ( !excludes_identity( c, d, p ) || has_edge( c, d, p ) || has_middle_point( c, d, level, p ) )
             insert_sorted( drop_from, lit );
         else
-            std::tie( c, d, block_at ) = generalize_from_core( c, d, level );
+            std::tie( c, d, p, block_at ) = generalize_from_core( c, d, p, level );
     };
 
+    // Bits are dropped before signals, so that arrows which can be expressed
+    // by signals end up so.
     for ( const auto lit : original_c )
         try_drop( c, lit );
 
     for ( const auto lit : original_d )
         try_drop( d, lit );
 
+    for ( const auto lit : original_p )
+        try_drop( p, lit );
+
     // TODO: Try to raise the level.
 
-    return { std::move( c ), std::move( d ), level };
+    return { std::move( c ), std::move( d ), std::move( p ), level };
 }
 
-auto verifier::generalize_from_core( std::span< const literal > s, std::span< const literal > t, int level )
-        -> std::tuple< std::vector< literal >, std::vector< literal >, int >
+auto verifier::generalize_from_core( std::span< const literal > s, std::span< const literal > t,
+                                     std::span< const literal > p_full, int level )
+        -> std::tuple< std::vector< literal >, std::vector< literal >, std::vector< literal >, int >
 {
     // We know that:
-    // - s /\ TF[ 0 ] /\ t' is unsatisfiable, i.e.
-    //   - s != t,
-    //   - s /\ T( X, X' ) /\ t' is unsatisfiable, and
-    // - s /\ TF[ k - 1 ]( X, X° ) /\ TF[ k - 1 ]( X°, X' ) /\ t' is
-    //   unsatisfiable (and this was the last call, where k = level).
-    // We need to produce subcubes c of s and d of t such that the previous
-    // two formulae are still unsatisfiable when c is substituted for s
-    // and d for t.
+    // - s /\ TF[ 0 ] /\ t' /\ p_full is unsatisfiable, i.e.
+    //   - (s, t, p_full) contains no identity pair,
+    //   - s /\ T( X, X' ) /\ t' /\ p_full is unsatisfiable, and
+    // - s /\ TF[ k - 1 ]( X, X° ) /\ TF[ k - 1 ]( X°, X' ) /\ t' /\ p_full
+    //   is unsatisfiable (and this was the last call, where k = level).
+    // We need to produce subcubes c of s, d of t and p of p_full such that
+    // the previous formulae are still unsatisfiable when they are
+    // substituted for s, t and p_full.
 
     assert( 1 <= level && level <= depth() );
     assert( is_state_cube( s ) );
@@ -783,25 +1192,25 @@ auto verifier::generalize_from_core( std::span< const literal > s, std::span< co
     // CONTRACT: The previous SAT call was has_middle_point and it
     //           returned false.
 
-    // TODO: Try to raise the level, or just remove the parameter
-    //       from the function.
-
     auto c = answering_core( level, s, []( literal lit ){ return lit; } );
     auto d = answering_core( level, t, [ & ]( literal lit ){ return prime( lit ); } );
+    auto p = answering_core( level, p_full, []( literal lit ){ return lit; } );
 
     // Cores ensure that
-    //   c /\ TF[ k - 1 ]( X, X° ) /\ TF[ k - 1 ]( X°, X' ) /\ d'
+    //   c /\ TF[ k - 1 ]( X, X° ) /\ TF[ k - 1 ]( X°, X' ) /\ d' /\ p
     // is unsatisfiable. We now need to make sure that
-    //   1. No state is in both c and d (i.e. c and d have empty intersection),
-    //   2. No state in c can reach a state in d in one step.
+    //   1. No pair (x, x) satisfies the arrow,
+    //   2. No state in c can reach a state in d in one step (respecting p).
 
-    // Let us first ensure that c /\ T( X, Y, X' ) /\ d' is unsatisfiable.
+    // Let us first ensure that c /\ T( X, Y, X' ) /\ d' /\ p is
+    // unsatisfiable. All the cubes are sorted, since they follow the order
+    // of s, t and p_full.
 
-    // Both cores are sorted, since they follow the order of s and t.
     assert( std::ranges::is_sorted( c, cube_literal_lt ) );
     assert( std::ranges::is_sorted( d, cube_literal_lt ) );
+    assert( std::ranges::is_sorted( p, cube_literal_lt ) );
 
-    while ( has_edge( c, d ) )
+    while ( has_edge( c, d, p ) )
     {
         // The edge found, partial if the query was answered on a slice.
         auto w = last_witness( 0 );
@@ -824,13 +1233,20 @@ auto verifier::generalize_from_core( std::span< const literal > s, std::span< co
             continue;
         }
 
+        if ( const auto p_conflict = signal_conflict( p_full, p, w ); p_conflict.has_value() )
+        {
+            insert_sorted( p, *p_conflict );
+            continue;
+        }
+
         // A partial edge (from a slice) need not determine a conflict
         // literal, since the conflict might be on a variable outside the
-        // slice. Ask the full solver for a complete edge then.
+        // slice. Ask the full solver for a complete edge then. Since s does
+        // not reach t in one step, the complete edge differs from s or t.
         assert( w.s.size() < static_cast< std::size_t >( _system->state_vars().size() ) );
         ++_stats.partial_edge_misses;
 
-        [[maybe_unused]] const bool sat = has_edge( c, d, true );
+        [[maybe_unused]] const bool sat = has_edge( c, d, p, true );
         assert( sat );
 
         w = last_witness( 0 );
@@ -848,25 +1264,26 @@ auto verifier::generalize_from_core( std::span< const literal > s, std::span< co
         }
     }
 
-    sort_literals( c );
-    sort_literals( d );
+    // Now, we only need to ensure that the arrow excludes identity pairs.
 
-    // Now, we only need to ensure that c and d have empty intersection.
-
-    if ( intersects_sorted( c, d ) )
+    if ( !excludes_identity( c, d, p ) )
     {
-        // We need to break the intersection by making sure that there is a
-        // literal that occurs in different polarities in c and d (a conflict
-        // literal). If the original s has an empty intersection with d, there
-        // is a conflict literal which we can add to c to restore the conflict
-        // with d. The case of non-intersecting c and t is symmetric. Finally,
-        // it might be the case that neither s and d nor c and t are in
-        // conflict. However, we know that the original cubes s and t
-        // definitely are in conflict, otherwise they wouldn't be blocked (and
-        // therefore generalized), since (s, t) would contain an identity
-        // arrow.
+        // A negative signal literal does so on its own. Otherwise, we need to
+        // make sure that there is a literal that occurs in different
+        // polarities in c and d (a conflict literal). If the original s has
+        // an empty intersection with d, there is a conflict literal which we
+        // can add to c to restore the conflict with d. The case of
+        // non-intersecting c and t is symmetric. Finally, it might be the
+        // case that neither s and d nor c and t are in conflict. However, we
+        // know that the original cubes s and t definitely are in conflict,
+        // otherwise they wouldn't be blocked (and therefore generalized),
+        // since (s, t) would contain an identity arrow.
 
-        if ( const auto diff1 = find_conflict_sorted( s, d ); diff1.has_value() )
+        if ( const auto breaker = identity_breaker( p_full ); breaker.has_value() )
+        {
+            insert_sorted( p, *breaker );
+        }
+        else if ( const auto diff1 = find_conflict_sorted( s, d ); diff1.has_value() )
         {
             insert_sorted( c, *diff1 );
         }
@@ -884,37 +1301,98 @@ auto verifier::generalize_from_core( std::span< const literal > s, std::span< co
         }
     }
 
-    assert( !intersects_sorted( c, d ) );
-    assert( !has_edge( c, d ) );
+    assert( excludes_identity( c, d, p ) );
+    assert( !has_edge( c, d, p ) );
 
     // The formula
-    //   c /\ TF[ k - 1 ]( X, X° ) /\ TF[ k - 1 ]( X°, X' ) /\ d'
+    //   c /\ TF[ k - 1 ]( X, X° ) /\ TF[ k - 1 ]( X°, X' ) /\ d' /\ p
     // must still be unsatisfiable.
 
-    assert( !has_middle_point( c, d, level ) );
+    assert( !has_middle_point( c, d, level, p ) );
 
-    return { std::move( c ), std::move( d ), level };
+    return { std::move( c ), std::move( d ), std::move( p ), level };
 }
 
-void verifier::block_arrow_at( cube s, cube t, int level, int start_from /* = 1 */ )
+// The signals of ( X, X' ) determined by the cubes s and t.
+std::vector< literal > verifier::signal_values( std::span< const literal > s, std::span< const literal > t ) const
+{
+    if ( _signals.empty() )
+        return {};
+
+    return _signals.evaluate_all( _sig_xx, s, t );
+}
+
+// Does every pair satisfying c /\ d' /\ p consist of two different states?
+// Under X' = X, all signals are true, so this holds iff c and d conflict or
+// p contains a negative literal.
+bool verifier::excludes_identity( std::span< const literal > c, std::span< const literal > d,
+                                  std::span< const literal > p )
+{
+    return !intersects_sorted( c, d ) || std::ranges::any_of( p, []( literal lit ){ return !lit.positive(); } );
+}
+
+// A literal of p_full, not yet in p, which the (partial) witness falsifies.
+std::optional< literal > verifier::signal_conflict( std::span< const literal > p_full, std::span< const literal > p,
+                                                    const witness& w ) const
+{
+    for ( const auto lit : p_full )
+    {
+        if ( std::ranges::binary_search( p, lit, cube_literal_lt ) )
+            continue;
+
+        const auto value = _signals.evaluate( _sig_xx.offset( lit.var() ), w.s, w.t );
+
+        if ( value.has_value() && *value != lit.positive() )
+            return lit;
+    }
+
+    return {};
+}
+
+// A negative literal of p_full, which excludes identity pairs on its own.
+// Prefers inequality of a whole word (the most general one).
+std::optional< literal > verifier::identity_breaker( std::span< const literal > p_full ) const
+{
+    auto best = std::optional< literal >{};
+    auto best_score = -1;
+
+    for ( const auto lit : p_full )
+    {
+        if ( lit.positive() )
+            continue;
+
+        const auto& sig = _signals.get( _sig_xx.offset( lit.var() ) );
+        const auto score = sig.position + ( sig.type == relational_signals::kind::prefix ? 1 << 20 : 0 );
+
+        if ( score > best_score )
+        {
+            best = lit;
+            best_score = score;
+        }
+    }
+
+    return best;
+}
+
+void verifier::block_arrow_at( cube c, cube d, cube p, int level, int start_from /* = 1 */ )
 {
     assert( 1 <= level && level <= depth() );
     assert( 1 <= start_from && start_from <= level );
-    assert( is_state_cube( s.literals() ) );
-    assert( is_state_cube( t.literals() ) );
+    assert( is_state_cube( c.literals() ) );
+    assert( is_state_cube( d.literals() ) );
 
-    for ( int d = start_from; d <= level; ++d )
+    for ( int k = start_from; k <= level; ++k )
     {
-        auto& arrows = _trace_blocked_arrows[ d ];
+        auto& arrows = _trace_blocked_arrows[ k ];
 
         for ( std::size_t i = 0; i < arrows.size(); )
         {
-            const auto& [ other_s, other_t ] = arrows[ i ];
+            const auto& other = arrows[ i ];
 
-            assert( is_state_cube( other_s.literals() ) );
-            assert( is_state_cube( other_t.literals() ) );
+            assert( is_state_cube( other.c.literals() ) );
+            assert( is_state_cube( other.d.literals() ) );
 
-            if ( s.subsumes( other_s ) && t.subsumes( other_t ) )
+            if ( c.subsumes( other.c ) && d.subsumes( other.d ) && p.subsumes( other.p ) )
             {
                 arrows[ i ] = arrows.back();
                 arrows.pop_back();
@@ -929,11 +1407,44 @@ void verifier::block_arrow_at( cube s, cube t, int level, int start_from /* = 1 
 
     const auto v = _trace_activators[ level ].var();
 
-    _error_solver.assert_formula( union_sorted( s.literals(), prime( t.literals() ) ).negate().activate( v ) );
-    _consecution_solver.assert_formula( union_sorted( s.literals(), circle( t.literals() ) ).negate().activate( v ) );
-    _consecution_solver.assert_formula( union_sorted( prime( t.literals() ), circle( s.literals() ) ).negate().activate( v ) );
+    // The negation of the conjunction of the parts, activated by v.
+    const auto blocking_clause = [ & ]( std::initializer_list< std::vector< literal > > parts )
+    {
+        auto clause = std::vector< literal >{};
 
-    _trace_blocked_arrows[ level ].emplace_back( std::move( s ), std::move( t ) );
+        for ( const auto& part : parts )
+            for ( const auto lit : part )
+                clause.push_back( !lit );
+
+        return cnf_formula::clause( clause ).activate( v );
+    };
+
+    const auto& cl = c.literals();
+    const auto& pl = p.literals();
+
+    _error_solver.assert_formula( blocking_clause( { cl, prime( d.literals() ), pl } ) );
+    _consecution_solver.assert_formula( blocking_clause( { cl, circle( d.literals() ),
+        shift_literals( _sig_xx, _sig_xm, pl ) } ) );
+    _consecution_solver.assert_formula( blocking_clause( { prime( d.literals() ), circle( cl ),
+        shift_literals( _sig_xx, _sig_mx, pl ) } ) );
+
+    if ( !pl.empty() )
+        ++_stats.relational_arrows;
+
+#ifndef NDEBUG
+    {
+        // The frames exclude the arrow in all copies.
+        const auto left = _consecution_solver.query().assume( activators_from( level ) ).assume( cl )
+            .assume( circle( d.literals() ) ).assume( shift_literals( _sig_xx, _sig_xm, pl ) ).is_sat();
+        const auto right = _consecution_solver.query().assume( activators_from( level ) ).assume( circle( cl ) )
+            .assume( prime( d.literals() ) ).assume( shift_literals( _sig_xx, _sig_mx, pl ) ).is_sat();
+        const auto error = _error_solver.query().assume( activators_from( level ) ).assume( cl )
+            .assume( prime( d.literals() ) ).assume( pl ).is_sat();
+        assert( !left && !right && !error );
+    }
+#endif
+
+    _trace_blocked_arrows[ level ].push_back( arrow{ std::move( c ), std::move( d ), std::move( p ) } );
 }
 
 std::vector< std::vector< literal > > verifier::build_counterexample( cex_handle root )
@@ -990,6 +1501,11 @@ void verifier::log_stats() const
     }
 
     logger::log_line_loud( "Partial edges without a conflict literal: {}", _stats.partial_edge_misses );
+
+    if ( !_signals.empty() )
+        logger::log_line_loud( "Signals: {} per pair, {} relational arrows blocked, {} adjacent and {} word abstractions, "
+            "{} of {} templates blocked", _signals.size(), _stats.relational_arrows, _stats.adjacent_abstractions,
+            _stats.word_abstractions, _stats.templates_blocked, _stats.templates_tried );
 }
 
 // Returns true if the system has been proven safe by finding an invariant.
@@ -1010,12 +1526,14 @@ bool verifier::propagate()
         // during the forthcoming iteration.
         const auto arrows = _trace_blocked_arrows[ i ];
 
-        for ( const auto& [ c, d ] : arrows )
+        for ( const auto& a : arrows )
         {
-            if ( !has_middle_point( c.literals(), d.literals(), i + 1 ) )
+            if ( !has_middle_point( a.c.literals(), a.d.literals(), i + 1, a.p.literals() ) )
             {
-                auto [ gen_c, gen_d, gen_level ] = generalize_from_core( c.literals(), d.literals(), i + 1 );
-                block_arrow_at( cube{ std::move( gen_c ), is_sorted }, cube{ std::move( gen_d ), is_sorted }, gen_level, i );
+                auto [ gen_c, gen_d, gen_p, gen_level ] =
+                    generalize_from_core( a.c.literals(), a.d.literals(), a.p.literals(), i + 1 );
+                block_arrow_at( cube{ std::move( gen_c ), is_sorted }, cube{ std::move( gen_d ), is_sorted },
+                                cube{ std::move( gen_p ), is_sorted }, gen_level, i );
             }
         }
 
@@ -1033,7 +1551,15 @@ void verifier::log_trace_content() const
     auto line = std::format( "{}:", depth() );
 
     for ( int i = 1; i <= depth(); ++i )
-        line += std::format( " {}", _trace_blocked_arrows[ i ].size() );
+    {
+        const auto& arrows = _trace_blocked_arrows[ i ];
+
+        if ( _signals.empty() )
+            line += std::format( " {}", arrows.size() );
+        else
+            line += std::format( " {}({})", arrows.size(),
+                std::ranges::count_if( arrows, []( const arrow& a ){ return !a.p.literals().empty(); } ) );
+    }
 
     logger::log_line_loud( "{}", line );
 

@@ -4,6 +4,7 @@
 #include "transition_system.hpp"
 #include "solver.hpp"
 #include "slicer.hpp"
+#include "signals.hpp"
 #include <vector>
 #include <optional>
 #include <random>
@@ -11,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <unordered_map>
 
 using cex_handle = std::size_t;
 
@@ -104,6 +106,22 @@ struct verifier_options
     // structure. Without it, slicing is disabled.
     const cnf_formula* structured_trans = nullptr;
     double slice_max_ratio = 0.25;
+
+    // Allow blocked arrows to contain relational signals (equalities of
+    // prefixes of two copies of a word, see docs/relational-signals.md).
+    // Has no effect on systems without words.
+    bool signals = false;
+};
+
+// A blocked arrow: no state in c reaches a state in d (in the number of
+// steps given by its level), restricted to pairs satisfying the signal cube
+// p. All three cubes are sorted, d is unprimed and p is over the signals of
+// the pair ( X, X' ) (empty if signals are not used).
+struct arrow
+{
+    cube c;
+    cube d;
+    cube p;
 };
 
 // A witness that some state in s has an edge (or a path of two steps, or a
@@ -163,7 +181,16 @@ private:
     cnf_formula _left_trans; // T(X, Y1, X°)
     cnf_formula _right_trans; // T(X°, Y2, X')
 
-    std::vector< std::vector< std::pair< cube, cube > > > _trace_blocked_arrows;
+    std::vector< std::vector< arrow > > _trace_blocked_arrows;
+
+    // Relational signals of the pairs ( X, X' ), ( X, X° ) and ( X°, X' ).
+    relational_signals _signals;
+    variable_range _sig_xx{ 1, 1 };
+    variable_range _sig_xm{ 1, 1 };
+    variable_range _sig_mx{ 1, 1 };
+
+    // For state variables that are bits of words: var id -> (word, position).
+    std::unordered_map< int, std::pair< int, int > > _bit_position;
     std::vector< literal > _trace_activators;
     cex_pool _cexes;
 
@@ -185,6 +212,11 @@ private:
         long sliced_queries = 0;
         long full_queries = 0;
         long partial_edge_misses = 0;
+        long relational_arrows = 0;
+        long word_abstractions = 0;
+        long adjacent_abstractions = 0;
+        long templates_tried = 0;
+        long templates_blocked = 0;
     } _stats;
 
     std::unique_ptr< cone_slicer > _edge_slicer;     // T( X, Y, X' ), free: X, Y
@@ -344,10 +376,21 @@ private:
     bool lookup_reachability( const proof_obligation& po );
     void record_reachability( const proof_obligation& po );
 
-    bool has_edge( std::span< const literal > c, std::span< const literal > d, bool need_model = false );
+    bool has_edge( std::span< const literal > c, std::span< const literal > d, std::span< const literal > p = {},
+                   bool need_model = false );
     bool has_middle_point( std::span< const literal > c, std::span< const literal > d, int level,
-                           bool need_model = false );
-    bool sliced_query( cone_slicer& slicer, int role, std::span< const literal > c, std::span< const literal > d );
+                           std::span< const literal > p = {}, bool need_model = false );
+    bool sliced_query( cone_slicer& slicer, int role, std::span< const literal > c, std::span< const literal > d,
+                       std::span< const literal > p );
+
+    [[nodiscard]] std::vector< literal > signal_values( std::span< const literal > s,
+                                                        std::span< const literal > t ) const;
+    [[nodiscard]] static bool excludes_identity( std::span< const literal > c, std::span< const literal > d,
+                                                 std::span< const literal > p );
+    [[nodiscard]] std::optional< literal > signal_conflict( std::span< const literal > p_full,
+                                                            std::span< const literal > p,
+                                                            const struct witness& w ) const;
+    [[nodiscard]] std::optional< literal > identity_breaker( std::span< const literal > p_full ) const;
     std::vector< literal > answering_core( int level, std::span< const literal > literals,
                                            const std::function< literal( literal ) >& f );
     bool answering_value( int level, variable var );
@@ -359,12 +402,19 @@ private:
 
     std::vector< literal > lift_middle_point( std::span< const literal > u, const cube& s, const cube& t, int level ) const;
 
-    auto generalize_blocked_arrow( std::span< const literal > s, std::span< const literal > t, int level )
-        -> std::tuple< std::vector< literal >, std::vector< literal >, int >;
-    auto generalize_from_core( std::span< const literal > s, std::span< const literal > t, int level )
-        -> std::tuple< std::vector< literal >, std::vector< literal >, int >;
+    auto generalize_blocked_arrow( std::span< const literal > s, std::span< const literal > t,
+                                   std::span< const literal > p_full, int level )
+        -> std::tuple< std::vector< literal >, std::vector< literal >, std::vector< literal >, int >;
+    auto generalize_from_core( std::span< const literal > s, std::span< const literal > t,
+                               std::span< const literal > p_full, int level )
+        -> std::tuple< std::vector< literal >, std::vector< literal >, std::vector< literal >, int >;
 
-    void block_arrow_at( cube s, cube t, int level, int start_from = 1 );
+    void block_arrow_at( cube c, cube d, cube p, int level, int start_from = 1 );
+    void instantiate_templates( const cube& c, const cube& d, const cube& p, int level );
+    [[nodiscard]] std::optional< std::vector< literal > > shift_bits( std::span< const literal > lits, int word,
+                                                                      int delta ) const;
+    [[nodiscard]] std::optional< std::vector< literal > > shift_signals( std::span< const literal > lits, int word,
+                                                                         int delta ) const;
 
     std::vector< std::vector< literal > > build_counterexample( cex_handle root );
 
