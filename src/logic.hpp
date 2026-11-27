@@ -248,6 +248,11 @@ public:
 
     [[nodiscard]] const std::vector< literal >& literals() const { return _literals; }
 
+    void append( const cnf_formula& other )
+    {
+        _literals.insert( _literals.end(), other._literals.begin(), other._literals.end() );
+    }
+
     [[nodiscard]] cnf_formula map( const std::regular_invocable< literal > auto& f ) const
     {
         auto res = cnf_formula{};

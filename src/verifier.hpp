@@ -3,12 +3,14 @@
 #include "logic.hpp"
 #include "transition_system.hpp"
 #include "solver.hpp"
+#include "slicer.hpp"
 #include <vector>
 #include <optional>
 #include <random>
 #include <tuple>
 #include <map>
 #include <memory>
+#include <functional>
 
 using cex_handle = std::size_t;
 
@@ -87,6 +89,30 @@ struct verifier_options
     // Remember all proven facts "s reaches r in <= 2^k steps" and answer
     // obligations (s, t, level) from them when r is in t and k <= level.
     bool cache = true;
+
+    // Answer edge and two-step queries on the cone of influence of the
+    // target cube (see cone_slicer), when the transition relation has at
+    // least slice_min_clauses clauses and the cone at most slice_max_ratio
+    // of them. Queries which need a model still use the full solvers.
+    bool slice = true;
+    std::size_t slice_min_clauses = 5000;
+
+    // The transition relation in the structured (Tseitin) form produced by
+    // the Aiger builder, which slicing requires. The relation of the system
+    // given to the verifier might have been simplified, which preserves its
+    // models over state, input and next-state variables, but not its
+    // structure. Without it, slicing is disabled.
+    const cnf_formula* structured_trans = nullptr;
+    double slice_max_ratio = 0.25;
+};
+
+// A witness that some state in s has an edge (or a path of two steps, or a
+// middle point) to some state in t. Both cubes are sorted, t is unprimed. The
+// witness says nothing about variables that are not mentioned in it.
+struct witness
+{
+    std::vector< literal > s;
+    std::vector< literal > t;
 };
 
 class verifier
@@ -156,7 +182,20 @@ private:
     {
         long cache_hits = 0;
         long cache_facts = 0;
+        long sliced_queries = 0;
+        long full_queries = 0;
+        long partial_edge_misses = 0;
     } _stats;
+
+    std::unique_ptr< cone_slicer > _edge_slicer;     // T( X, Y, X' ), free: X, Y
+    std::unique_ptr< cone_slicer > _two_step_slicer; // T( X, Y1, X° ) /\ T( X°, Y2, X' ), free: X, Y1, Y2
+
+    // The solver which answered the last edge (index 0) or two-step (index 1)
+    // query, and its slice (nullptr for the full solver).
+    solver* _answering[ 2 ] = { nullptr, nullptr };
+    const cone_slicer::slice* _answering_slice[ 2 ] = { nullptr, nullptr };
+    bool _last_sliced_result = false;
+
 
     [[nodiscard]] int depth() const
     {
@@ -305,8 +344,14 @@ private:
     bool lookup_reachability( const proof_obligation& po );
     void record_reachability( const proof_obligation& po );
 
-    bool has_edge( std::span< const literal > c, std::span< const literal > d );
-    bool has_middle_point( std::span< const literal > c, std::span< const literal > d, int level );
+    bool has_edge( std::span< const literal > c, std::span< const literal > d, bool need_model = false );
+    bool has_middle_point( std::span< const literal > c, std::span< const literal > d, int level,
+                           bool need_model = false );
+    bool sliced_query( cone_slicer& slicer, int role, std::span< const literal > c, std::span< const literal > d );
+    std::vector< literal > answering_core( int level, std::span< const literal > literals,
+                                           const std::function< literal( literal ) >& f );
+    bool answering_value( int level, variable var );
+    witness last_witness( int level );
 
     bool has_concrete_edge( const proof_obligation& po );
     bool has_path_of_length_two( const proof_obligation& po );

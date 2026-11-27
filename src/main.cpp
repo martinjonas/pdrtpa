@@ -17,7 +17,7 @@ namespace
 {
 
 constexpr const char* help_content =
-    "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] <input.aig>";
+    "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] [--no-slice] [--slice-min=<clauses>] <input.aig>";
 
 std::string format_witness( const transition_system& sys, const verifier::result_t& counterexample )
 {
@@ -107,6 +107,14 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             {
                 options.cache = false;
             }
+            else if ( arg == "--no-slice" )
+            {
+                options.slice = false;
+            }
+            else if ( arg.starts_with( "--slice-min=" ) )
+            {
+                options.slice_min_clauses = std::stoul( arg.substr( 12 ) );
+            }
             else if ( arg.starts_with( "-s" ) )
             {
                 seed_string = arg;
@@ -175,6 +183,8 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
     logger::log_line_loud( "OK" );
     logger::log_line_loud( "Running..." );
     logger::log_debug( "\n" );
+
+    options.structured_trans = &system->trans();
 
     auto engine = verifier{ store, simplified_system, seed, options };
     const auto result = engine.run();

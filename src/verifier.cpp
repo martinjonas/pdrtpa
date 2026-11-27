@@ -113,6 +113,55 @@ void verifier::initialize()
 
     _two_steps_solver.assert_formula( _left_trans );
     _two_steps_solver.assert_formula( _right_trans );
+
+    _answering[ 0 ] = &_one_step_solver;
+    _answering[ 1 ] = &_two_steps_solver;
+
+    const auto trans_clauses = static_cast< std::size_t >(
+        std::ranges::count( _system->trans().literals(), literal::separator ) );
+
+    if ( _options.slice && _options.structured_trans != nullptr && trans_clauses >= _options.slice_min_clauses )
+    {
+        constexpr std::size_t max_cached = 4096;
+        constexpr int top = std::numeric_limits< int >::max();
+        constexpr int middle = 1 << 29;
+
+        // Gates are numbered so that their inputs come first (the Aiger
+        // builder follows the order of the reencoded Aiger file).
+        const auto& trans = *_options.structured_trans;
+
+        _edge_slicer = std::make_unique< cone_slicer >( trans, [ this ]( variable v )
+        {
+            switch ( _system->get_var_info( v ).first )
+            {
+                case var_type::auxiliary: return v.id();
+                case var_type::next_state: return top;
+                default: return 0;
+            }
+        }, _options.slice_max_ratio, max_cached );
+
+        // In T( X, Y1, X° ) /\ T( X°, Y2, X' ), the gates of the left copy
+        // are below X°, which is below the gates of the right copy.
+        auto two_steps = trans.map( [ & ]( literal l ){ return make_left_trans( l ); } );
+        two_steps.append( trans.map( [ & ]( literal l ){ return make_right_trans( l ); } ) );
+
+        _two_step_slicer = std::make_unique< cone_slicer >( std::move( two_steps ), [ this ]( variable v )
+        {
+            if ( _middle_state_vars.contains( v ) )
+                return middle;
+            if ( _right_aux_vars.contains( v ) )
+                return middle + 1 + _right_aux_vars.offset( v );
+            if ( _right_input_vars.contains( v ) )
+                return 0;
+
+            switch ( _system->get_var_info( v ).first )
+            {
+                case var_type::auxiliary: return v.id();
+                case var_type::next_state: return top;
+                default: return 0;
+            }
+        }, _options.slice_max_ratio, max_cached );
+    }
 }
 
 auto verifier::check() -> result_t
@@ -355,10 +404,17 @@ bool verifier::solve_obligation_impl( const proof_obligation& po )
 // Is
 //   c /\ T( X, Y, X' ) /\ d'
 // satisfiable?
-bool verifier::has_edge( std::span< const literal > c, std::span< const literal > d )
+bool verifier::has_edge( std::span< const literal > c, std::span< const literal > d, bool need_model )
 {
     assert( is_state_cube( c ) );
     assert( is_state_cube( d ) );
+
+    if ( !need_model && _edge_slicer && sliced_query( *_edge_slicer, 0, c, d ) )
+        return _last_sliced_result;
+
+    ++_stats.full_queries;
+    _answering[ 0 ] = &_one_step_solver;
+    _answering_slice[ 0 ] = nullptr;
 
     return get_solver_for( 0 )
            .query()
@@ -367,14 +423,135 @@ bool verifier::has_edge( std::span< const literal > c, std::span< const literal 
            .is_sat();
 }
 
+// Answer c /\ R /\ d' on the slice of R for the variables of d', where R is
+// the relation of the slicer. Returns false if the cone is too large to be
+// sliced; otherwise the result is in _last_sliced_result and the slice is
+// recorded as the answering solver for the given role.
+bool verifier::sliced_query( cone_slicer& slicer, int role, std::span< const literal > c,
+                             std::span< const literal > d )
+{
+    auto roots = std::vector< variable >{};
+    roots.reserve( d.size() );
+
+    for ( const auto lit : d )
+        roots.push_back( prime( lit ).var() );
+
+    auto* sl = slicer.get( roots );
+
+    if ( sl == nullptr )
+        return false;
+
+    ++_stats.sliced_queries;
+
+    auto builder = sl->slv.query();
+
+    for ( const auto lit : c )
+        if ( const auto local = sl->to_local( lit ); local.has_value() )
+            builder.assume( *local );
+
+    for ( const auto lit : d )
+        builder.assume( *sl->to_local( prime( lit ) ) );
+
+    _last_sliced_result = builder.is_sat();
+
+#ifndef NDEBUG
+    {
+        // The slice must answer exactly as the full relation would.
+        auto& full = role == 0 ? _one_step_solver : _two_steps_solver;
+        [[maybe_unused]] const bool expected = full.query().assume( c ).assume( prime( d ) ).is_sat();
+        assert( expected == _last_sliced_result );
+    }
+#endif
+
+    _answering[ role ] = &sl->slv;
+    _answering_slice[ role ] = sl;
+
+    return true;
+}
+
+// The literals l of the given ones such that f( l ) is in the core of the
+// last unsatisfiable query of the level.
+std::vector< literal > verifier::answering_core( int level, std::span< const literal > literals,
+                                                 const std::function< literal( literal ) >& f )
+{
+    if ( level > 1 )
+        return _consecution_solver.get_core_mapped( literals, f );
+
+    const auto* sl = _answering_slice[ level ];
+
+    if ( sl == nullptr )
+        return _answering[ level ]->get_core_mapped( literals, f );
+
+    auto core = std::vector< literal >{};
+
+    for ( const auto lit : literals )
+    {
+        const auto local = sl->to_local( f( lit ) );
+
+        if ( local.has_value() && _answering[ level ]->is_in_core( *local ) )
+            core.push_back( lit );
+    }
+
+    return core;
+}
+
+// The value of the variable in the model of the last satisfiable query of
+// the level. For a slice, the variable must be in the slice.
+bool verifier::answering_value( int level, variable var )
+{
+    if ( level > 1 )
+        return _consecution_solver.is_true_in_model( var );
+
+    const auto* sl = _answering_slice[ level ];
+
+    if ( sl == nullptr )
+        return _answering[ level ]->is_true_in_model( var );
+
+    return _answering[ level ]->is_true_in_model( sl->to_local( literal{ var } )->var() );
+}
+
+// The witness of the last satisfiable edge (level 0) or middle-point
+// (level >= 1) query. For sliced queries, the witness is partial: it only
+// mentions variables of the slice, and every state agreeing with s on these
+// variables has an edge to some state agreeing with t on them.
+witness verifier::last_witness( int level )
+{
+    const auto* sl = level <= 1 ? _answering_slice[ level ] : nullptr;
+    auto w = witness{};
+
+    for ( int i = 0; i < _system->state_vars().size(); ++i )
+    {
+        const auto x = _system->state_vars().nth( i );
+        const auto xp = _system->next_state_vars().nth( i );
+
+        if ( sl == nullptr || sl->contains( x ) )
+            w.s.emplace_back( x, answering_value( level, x ) );
+        if ( sl == nullptr || sl->contains( xp ) )
+            w.t.emplace_back( x, answering_value( level, xp ) );
+    }
+
+    return w;
+}
+
 // Is
 //   c /\ TF[ level - 1 ]( X, X° ) /\ TF[ level - 1 ]( X°, X' ) /\ d'
 // satisfiable?
-bool verifier::has_middle_point( std::span< const literal > c, std::span< const literal > d, int level )
+bool verifier::has_middle_point( std::span< const literal > c, std::span< const literal > d, int level,
+                                 bool need_model )
 {
     assert( is_state_cube( c ) );
     assert( is_state_cube( d ) );
     assert( level >= 1 && level <= depth() );
+
+    if ( level == 1 )
+    {
+        if ( !need_model && _two_step_slicer && sliced_query( *_two_step_slicer, 1, c, d ) )
+            return _last_sliced_result;
+
+        ++_stats.full_queries;
+        _answering[ 1 ] = &_two_steps_solver;
+        _answering_slice[ 1 ] = nullptr;
+    }
 
     auto builder = get_solver_for( level ).query();
 
@@ -392,7 +569,10 @@ bool verifier::has_concrete_edge( const proof_obligation& po )
     assert( is_state_cube( get_s( po ).literals() ) );
     assert( is_state_cube( get_t( po ).literals() ) );
 
-    if ( has_edge( get_s( po ).literals(), get_t( po ).literals() ) )
+    // Most of these queries are unsatisfiable, so answer them on the slice
+    // first and only ask the full solver when a model is needed.
+    if ( has_edge( get_s( po ).literals(), get_t( po ).literals() ) &&
+         has_edge( get_s( po ).literals(), get_t( po ).literals(), true ) )
     {
         auto& entry = _cexes.get( po.handle() );
         auto& slv = get_solver_for( 0 );
@@ -416,7 +596,7 @@ bool verifier::has_path_of_length_two( const proof_obligation& po )
     assert( is_state_cube( get_t( po ).literals() ) );
     assert( po.level() == 1 );
 
-    if ( !has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level() ) )
+    if ( !has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level(), true ) )
         return false;
 
     auto& slv = get_solver_for( po.level() );
@@ -606,8 +786,8 @@ auto verifier::generalize_from_core( std::span< const literal > s, std::span< co
     // TODO: Try to raise the level, or just remove the parameter
     //       from the function.
 
-    auto c = get_solver_for( level ).get_core( s );
-    auto d = get_solver_for( level ).get_core_mapped( t, [ & ]( literal lit ){ return prime( lit ); } );
+    auto c = answering_core( level, s, []( literal lit ){ return lit; } );
+    auto d = answering_core( level, t, [ & ]( literal lit ){ return prime( lit ); } );
 
     // Cores ensure that
     //   c /\ TF[ k - 1 ]( X, X° ) /\ TF[ k - 1 ]( X°, X' ) /\ d'
@@ -617,28 +797,54 @@ auto verifier::generalize_from_core( std::span< const literal > s, std::span< co
 
     // Let us first ensure that c /\ T( X, Y, X' ) /\ d' is unsatisfiable.
 
+    // Both cores are sorted, since they follow the order of s and t.
+    assert( std::ranges::is_sorted( c, cube_literal_lt ) );
+    assert( std::ranges::is_sorted( d, cube_literal_lt ) );
+
     while ( has_edge( c, d ) )
     {
+        // The edge found, partial if the query was answered on a slice.
+        auto w = last_witness( 0 );
+
         // Small experiments suggest that preference for adding to c is a more
         // performant strategy than preferring d (or tossing a coin). There
         // are, however, some benchmarks where that is not the case, but we
         // know of no heuristic that would choose this dynamically and more
         // intelligently.
 
-        const auto ss = get_solver_for( 0 ).get_model( _system->state_vars() );
-        const auto c_conflict = find_conflict_sorted( s, ss );
-
-        if ( c_conflict.has_value() )
+        if ( const auto c_conflict = find_conflict_sorted( s, w.s ); c_conflict.has_value() )
         {
-            c.push_back( *c_conflict );
+            insert_sorted( c, *c_conflict );
+            continue;
+        }
+
+        if ( const auto d_conflict = find_conflict_sorted( t, w.t ); d_conflict.has_value() )
+        {
+            insert_sorted( d, *d_conflict );
+            continue;
+        }
+
+        // A partial edge (from a slice) need not determine a conflict
+        // literal, since the conflict might be on a variable outside the
+        // slice. Ask the full solver for a complete edge then.
+        assert( w.s.size() < static_cast< std::size_t >( _system->state_vars().size() ) );
+        ++_stats.partial_edge_misses;
+
+        [[maybe_unused]] const bool sat = has_edge( c, d, true );
+        assert( sat );
+
+        w = last_witness( 0 );
+
+        if ( const auto c_conflict = find_conflict_sorted( s, w.s ); c_conflict.has_value() )
+        {
+            insert_sorted( c, *c_conflict );
         }
         else
         {
-            const auto tt = unprime( get_solver_for( 0 ).get_model( _system->next_state_vars() ) );
-            const auto d_conflict = find_conflict_sorted( t, tt );
+            const auto d_conflict = find_conflict_sorted( t, w.t );
 
             assert( d_conflict.has_value() );
-            d.push_back( *d_conflict );
+            insert_sorted( d, *d_conflict );
         }
     }
 
@@ -773,6 +979,17 @@ std::vector< std::vector< literal > > verifier::build_counterexample( cex_handle
 void verifier::log_stats() const
 {
     logger::log_line_loud( "Reachability cache: {} facts, {} hits", _stats.cache_facts, _stats.cache_hits );
+    logger::log_line_loud( "Queries: {} sliced, {} full", _stats.sliced_queries, _stats.full_queries );
+
+    for ( const auto* slicer : { _edge_slicer.get(), _two_step_slicer.get() } )
+    {
+        if ( slicer != nullptr )
+            logger::log_line_loud( "Slicer ({} clauses): {} slices built, {} too large, {} reused, {:.2f}s building",
+                slicer->num_clauses(), slicer->stats.builds, slicer->stats.too_large, slicer->stats.hits,
+                slicer->stats.build_time );
+    }
+
+    logger::log_line_loud( "Partial edges without a conflict literal: {}", _stats.partial_edge_misses );
 }
 
 // Returns true if the system has been proven safe by finding an invariant.
@@ -820,8 +1037,7 @@ void verifier::log_trace_content() const
 
     logger::log_line_loud( "{}", line );
 
-    if ( _options.cache )
-        log_stats();
+    log_stats();
 }
 
 // Returns true if cube contains only state variables. Used for assertions
