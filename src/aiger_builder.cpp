@@ -1,4 +1,8 @@
 #include "aiger_builder.hpp"
+#include <functional>
+#include <algorithm>
+#include <string_view>
+#include <map>
 #include <limits>
 
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
@@ -293,6 +297,64 @@ cnf_formula build_trans( const context& ctx )
     return trans;
 }
 
+// Group state variables into words according to latch names of the form
+// "name[index]". Only words with at least two bits (in the cone of
+// influence) are kept, with bits ordered from the highest index.
+std::vector< word > build_words( const context& ctx )
+{
+    const auto& aig = *ctx.preprocessed_aiger.aig;
+    auto bits = std::map< std::string, std::vector< std::pair< unsigned long, variable > > >{};
+
+    for ( auto i = 0u; i < aig.num_latches; ++i )
+    {
+        const auto& latch = aig.latches[ i ];
+
+        if ( latch.name == nullptr )
+            continue;
+
+        const auto it = ctx.state_vars_table.find( latch.lit );
+
+        if ( it == ctx.state_vars_table.end() )
+            continue;
+
+        const auto name = std::string_view{ latch.name };
+
+        if ( name.size() < 4 || name.back() != ']' )
+            continue;
+
+        const auto open = name.rfind( '[' );
+
+        if ( open == std::string_view::npos || open == 0 || open + 2 >= name.size() )
+            continue;
+
+        const auto digits = name.substr( open + 1, name.size() - open - 2 );
+
+        if ( !std::ranges::all_of( digits, []( char ch ){ return ch >= '0' && ch <= '9'; } ) )
+            continue;
+
+        bits[ std::string{ name.substr( 0, open ) } ].emplace_back( std::stoul( std::string{ digits } ), it->second );
+    }
+
+    auto words = std::vector< word >{};
+
+    for ( auto& [ name, entries ] : bits )
+    {
+        if ( entries.size() < 2 )
+            continue;
+
+        std::ranges::sort( entries, std::greater{}, []( const auto& e ){ return e.first; } );
+
+        auto w = word{ name, {} };
+
+        for ( const auto& [ index, var ] : entries )
+            w.bits.push_back( var );
+
+        words.push_back( std::move( w ) );
+    }
+
+    return words;
+}
+
 cnf_formula build_error( const context& ctx )
 {
     const auto& aiger = ctx.preprocessed_aiger;
@@ -386,7 +448,7 @@ transition_system build_from_context( const context& ctx )
     return transition_system
     {
         ctx.input_vars, ctx.state_vars, ctx.next_state_vars, ctx.and_vars, std::move( initial_cube ),
-        build_init( ctx ), build_trans( ctx ), build_error( ctx )
+        build_init( ctx ), build_trans( ctx ), build_error( ctx ), build_words( ctx )
     };
 }
 

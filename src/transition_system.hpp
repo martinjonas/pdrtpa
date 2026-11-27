@@ -3,6 +3,19 @@
 #include "logic.hpp"
 #include <vector>
 #include <utility>
+#include <string>
+
+// A group of state variables forming a machine word (e.g. the bits of an
+// integer counter), recovered from latch names such as "x[3]". Bits are
+// ordered from the most significant one. Words only serve as a vocabulary
+// for lemmas (e.g. equalities of prefixes of two copies of a word), so a
+// missing or wrongly ordered bit can make lemmas less useful, but never
+// affects correctness.
+struct word
+{
+    std::string name;
+    std::vector< variable > bits;
+};
 
 enum class var_type
 {
@@ -39,13 +52,15 @@ class transition_system
     cnf_formula _trans;
     cnf_formula _error;
 
+    std::vector< word > _words;
+
 public:
     transition_system( variable_range input_vars, variable_range state_vars, variable_range next_state_vars,
                        variable_range aux_vars, std::vector< bool > init_cube, cnf_formula init,
-                       cnf_formula trans, cnf_formula error ) noexcept
+                       cnf_formula trans, cnf_formula error, std::vector< word > words = {} ) noexcept
             : _input_vars{ input_vars }, _state_vars{ state_vars }, _next_state_vars{ next_state_vars },
               _aux_vars{ aux_vars }, _initial_cube( std::move( init_cube ) ), _init{ std::move( init ) },
-              _trans{ std::move( trans ) }, _error{ std::move( error ) }
+              _trans{ std::move( trans ) }, _error{ std::move( error ) }, _words{ std::move( words ) }
     {
         assert( state_vars.size() == next_state_vars.size() );
     }
@@ -60,6 +75,7 @@ public:
     [[nodiscard]] const cnf_formula& init() const { return _init; }
     [[nodiscard]] const cnf_formula& trans() const { return _trans; }
     [[nodiscard]] const cnf_formula& error() const { return _error; }
+    [[nodiscard]] const std::vector< word >& words() const { return _words; }
 
     // Returns the type of the variable and its position within the respective
     // variable range.

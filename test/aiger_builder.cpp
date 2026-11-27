@@ -814,3 +814,32 @@ TEST_CASE( "Variable that cannot influence the error is removed" )
         check_system( ctx, system );
     }
 }
+
+TEST_CASE( "Words from latch names" )
+{
+    // Three latches driven by an input, all in the cone of the output:
+    // x[0], x[1] form a word, y does not (a single bit, no index).
+    auto aig = read_aiger(
+        "aag 6 1 3 1 2\n"
+        "2\n"
+        "4 2\n"
+        "6 2\n"
+        "8 2\n"
+        "12\n"
+        "10 4 6\n"
+        "12 10 8\n"
+        "l0 x[0]\n"
+        "l1 x[1]\n"
+        "l2 y\n" );
+
+    auto store = variable_store{};
+    auto res = build_from_aiger( store, *aig );
+
+    REQUIRE( res.has_value() );
+    REQUIRE( res->words().size() == 1 );
+    REQUIRE( res->words()[ 0 ].name == "x" );
+
+    // Bits are ordered from the most significant one.
+    const auto& bits = res->words()[ 0 ].bits;
+    REQUIRE( bits == std::vector{ res->state_vars().nth( 1 ), res->state_vars().nth( 0 ) } );
+}
