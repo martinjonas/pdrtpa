@@ -670,18 +670,66 @@ std::vector< bit_pair > simulate_bit_pairs( const context& ctx )
         }
     }
 
+
+    // Keep-by-simulation part of --filter-pairs: from random states, does the
+    // relation hold non-trivially in some step (delay 0: y = x before and
+    // after while x changes; delay 1: y' = x while y changes)?
+    auto index_of = std::unordered_map< int, unsigned >{};
+    for ( auto i = 0u; i < n; ++i )
+        if ( var_of[ i ] )
+            index_of.emplace( var_of[ i ]->id(), i );
+
+    for ( int run = 0; run < 2 && !pairs.empty(); ++run )
+    {
+        auto state = std::vector< std::uint64_t >( n );
+        for ( auto& v : state )
+            v = rng();
+
+        for ( int step = 0; step < steps; ++step )
+        {
+            for ( auto i = 0u; i < aig.num_inputs; ++i )
+                values[ aiger_lit2var( aig.inputs[ i ].lit ) ] = rng();
+            for ( auto i = 0u; i < n; ++i )
+                values[ aiger_lit2var( aig.latches[ i ].lit ) ] = state[ i ];
+            for ( auto i = 0u; i < aig.num_ands; ++i )
+                values[ aiger_lit2var( aig.ands[ i ].lhs ) ] = get( aig.ands[ i ].rhs0 ) & get( aig.ands[ i ].rhs1 );
+
+            auto next = std::vector< std::uint64_t >( n );
+            for ( auto i = 0u; i < n; ++i )
+                next[ i ] = get( aig.latches[ i ].next );
+
+            for ( auto& bp : pairs )
+            {
+                if ( bp.simulated )
+                    continue;
+
+                const auto x = index_of.at( bp.x.id() );
+                const auto y = index_of.at( bp.y.id() );
+                const auto neg = bp.negated ? ~std::uint64_t{ 0 } : 0;
+
+                const auto holds = bp.delay == 0
+                    ? ~( state[ x ] ^ state[ y ] ^ neg ) & ~( next[ x ] ^ next[ y ] ^ neg ) & ( state[ x ] ^ next[ x ] )
+                    : ~( next[ y ] ^ state[ x ] ^ neg ) & ( state[ y ] ^ next[ y ] );
+
+                bp.simulated = holds != 0;
+            }
+
+            state = std::move( next );
+        }
+    }
     return pairs;
 }
 
-// Analysis (environment variable PDRTPA_ANALYZE_SIGNALS): how many of the
-// quadratically many signals of pairs could random simulation rule out?
-// Simulation starts in random states (frames over-approximate paths from all
-// states), and for every threshold also with the word just below it. A pair
-// of words is kept if some simulated path of 1 .. 32 steps changes both by
-// the same nonzero difference (cross signals), a (threshold, word) pair if
-// some path crossing the threshold changes the word by w' - K != 0 (offset
-// signals).
-void analyze_word_signals( const context& ctx, const std::vector< word >& words )
+// Keep-by-simulation part of --filter-pairs for words: which pairs of the
+// quadratically many signals of pairs show their relation non-trivially on
+// simulated paths? Simulation starts in random states (frames over-approximate
+// paths from all states), and for every threshold also with the word just
+// below it. A pair of words is recorded if some simulated path of 1 .. 32
+// steps changes both by the same nonzero difference (cross signals), a
+// (threshold, word) pair if some path crossing the threshold changes the word
+// by w' - K != 0 (offset signals). The verifier decides the other pairs by
+// SAT.
+void simulate_word_pairs( const context& ctx, std::vector< word >& words )
 {
     const auto& aig = *ctx.preprocessed_aiger.aig;
     constexpr int steps = 32;
@@ -772,17 +820,20 @@ void analyze_word_signals( const context& ctx, const std::vector< word >& words 
     const auto usable = [ & ]( const word& w ){ return w.bits.size() <= 63 && std::ranges::all_of( w.bits,
         [ & ]( variable v ){ return lit_of.contains( v.id() ); } ); };
 
-    if ( !std::ranges::all_of( words, usable ) )
-    {
-        std::fprintf( stderr, "analysis: words not usable\n" );
+    // Bounded work: gate evaluations and pair checks.
+    auto same_width_pairs = std::size_t{ 0 };
+    for ( std::size_t w = 0; w < words.size(); ++w )
+        for ( std::size_t v = w + 1; v < words.size(); ++v )
+            same_width_pairs += words[ w ].bits.size() == words[ v ].bits.size() ? 1 : 0;
+
+    if ( words.empty() || !std::ranges::all_of( words, usable ) ||
+         ( aig.num_ands + aig.num_latches ) * steps * 4 > 200'000'000 || same_width_pairs * steps * steps * 32 > 500'000'000 )
         return;
-    }
 
     const auto mask = [ & ]( std::size_t w ){ return ( std::uint64_t{ 1 } << words[ w ].bits.size() ) - 1; };
     const auto random_runs = std::vector< trace >{ simulate( -1, 0 ), simulate( -1, 0 ) };
 
     // Cross pairs.
-    auto cross_total = 0, cross_kept = 0, cross_signals = 0, cross_kept_signals = 0;
 
     for ( std::size_t w = 0; w < words.size(); ++w )
     {
@@ -791,8 +842,6 @@ void analyze_word_signals( const context& ctx, const std::vector< word >& words 
             if ( words[ w ].bits.size() != words[ v ].bits.size() )
                 continue;
 
-            ++cross_total;
-            cross_signals += 2 * static_cast< int >( words[ w ].bits.size() );
             auto kept = false;
 
             for ( const auto& run : random_runs )
@@ -806,23 +855,15 @@ void analyze_word_signals( const context& ctx, const std::vector< word >& words 
                         }
 
             if ( kept )
-            {
-                ++cross_kept;
-                cross_kept_signals += 2 * static_cast< int >( words[ w ].bits.size() );
-            }
+                words[ w ].simulated_cross.push_back( static_cast< int >( v ) );
         }
     }
 
     // Offset pairs (threshold of w, other word v of the same width).
-    auto offset_total = 0, offset_kept = 0, threshold_count = 0, per_word = 0;
-
     for ( std::size_t w = 0; w < words.size(); ++w )
     {
-        per_word += 4 * static_cast< int >( words[ w ].bits.size() );
-
         for ( const auto value : words[ w ].thresholds )
         {
-            ++threshold_count;
             const auto run = simulate( static_cast< int >( w ), value );
 
             for ( std::size_t v = 0; v < words.size(); ++v )
@@ -830,7 +871,6 @@ void analyze_word_signals( const context& ctx, const std::vector< word >& words 
                 if ( v == w || words[ v ].bits.size() != words[ w ].bits.size() )
                     continue;
 
-                ++offset_total;
                 auto kept = false;
 
                 for ( int t = 0; t < steps && !kept; ++t )
@@ -843,16 +883,12 @@ void analyze_word_signals( const context& ctx, const std::vector< word >& words 
                             kept = a < value && value <= b && dv != 0 && dv == ( ( b - value ) & mask( w ) );
                         }
 
-                offset_kept += kept ? 1 : 0;
+                if ( kept )
+                    words[ w ].simulated_offsets.emplace_back( value, static_cast< int >( v ) );
             }
         }
     }
 
-    const auto width = words.empty() ? 0 : static_cast< int >( words[ 0 ].bits.size() );
-    std::fprintf( stderr, "analysis: %zu words, %d thresholds; per-word signals %d; cross pairs %d -> %d kept "
-                  "(signals %d -> %d); offset pairs %d -> %d kept (signals %d -> %d)\n", words.size(),
-                  threshold_count, per_word, cross_total, cross_kept, cross_signals, cross_kept_signals,
-                  offset_total, offset_kept, offset_total * 2 * width, offset_kept * 2 * width );
 }
 
 std::vector< word > build_words( const context& ctx )
@@ -909,8 +945,7 @@ std::vector< word > build_words( const context& ctx )
 
     detect_thresholds( ctx, words );
 
-    if ( std::getenv( "PDRTPA_ANALYZE_SIGNALS" ) != nullptr )
-        analyze_word_signals( ctx, words );
+    simulate_word_pairs( ctx, words );
 
     return words;
 }

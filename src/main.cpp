@@ -136,6 +136,10 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             {
                 options.signals = true;
             }
+            else if ( arg == "--filter-pairs" )
+            {
+                options.filter_pairs = true;
+            }
             else if ( arg == "--bit-pairs" )
             {
                 options.signals = true;

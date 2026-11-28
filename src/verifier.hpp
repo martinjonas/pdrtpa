@@ -123,6 +123,12 @@ struct verifier_options
     // simulation did not disprove (y = x, y' = x, possibly negated).
     bool bit_pairs = false;
 
+    // Keep only signals of pairs (cross and offset signals of words, pairs of
+    // bits) whose relation holds non-trivially on some path: as seen in
+    // simulation from random states, otherwise decided by SAT over paths of
+    // one and two steps from any state.
+    bool filter_pairs = false;
+
     // With signals, also use the bits of the difference x' - x of every word
     // and equalities of the differences of words of the same width.
     bool difference_signals = false;
@@ -532,6 +538,7 @@ private:
     void block_arrow_at( cube c, cube d, cube p, int level, int start_from = 1 );
     void instantiate_templates( const cube& c, const cube& d, const cube& p, int level );
     void seed_families( int level );
+    [[nodiscard]] relational_signals filtered_signals( const std::vector< word >& words );
     [[nodiscard]] bool family_arrow( const proof_obligation& po );
     [[nodiscard]] std::vector< int > family_tag( std::span< const literal > p, int level ) const;
     void transfer_family_condition( const family_condition& condition, int level );

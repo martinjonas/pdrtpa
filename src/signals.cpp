@@ -76,7 +76,7 @@ void define_xor3( cnf_formula& f, literal s, literal x, literal y, literal z )
 }
 
 relational_signals::relational_signals( std::vector< word > words, bool with_differences,
-                                        std::vector< bit_pair > bit_pairs ) :
+                                        std::vector< bit_pair > bit_pairs, const pair_filter* filter ) :
     _words{ std::move( words ) }, _bit_pairs{ std::move( bit_pairs ) }
 {
     // Pairs first: they do not depend on other signals.
@@ -122,7 +122,8 @@ relational_signals::relational_signals( std::vector< word > words, bool with_dif
     {
         for ( int v = w + 1; v < n_words; ++v )
         {
-            if ( width( w ) != width( v ) )
+            // Single bits form pairs as bit_pairs (if at all).
+            if ( width( w ) != width( v ) || width( w ) == 1 || ( filter != nullptr && !filter->cross( w, v ) ) )
                 continue;
 
             _pairs.push_back( { w, v, size() } );
@@ -158,7 +159,7 @@ relational_signals::relational_signals( std::vector< word > words, bool with_dif
 
             for ( int v = 0; v < n_words; ++v )
             {
-                if ( v == w || width( v ) != n )
+                if ( v == w || width( v ) != n || ( filter != nullptr && !filter->offset( w, value, v ) ) )
                     continue;
 
                 _thresholds[ t ].others.push_back( v );
