@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "aiger.hpp"
 #include "logic.hpp"
 #include "transition_system.hpp"
@@ -253,6 +254,14 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
     logger::log_debug( "\n" );
     logger::log_line_loud( "Finished" );
     logger::log_line_loud( "Printing the witness to stdout...\n" );
+
+    if ( std::getenv( "PDRTPA_CHECK_INVARIANT" ) != nullptr )
+    {
+        logger::log_line_loud( "Invariant check: {} failing clauses", engine.check_invariant() );
+
+        if ( !result.has_value() )
+            ( void ) engine.check_certificate();
+    }
 
     std::print( "{}", format_witness( *system, result, engine.counterexample_initial_state() ) );
 

@@ -1,5 +1,7 @@
 #include "verifier.hpp"
 #include <numeric>
+#include <cstdio>
+#include <cstdlib>
 #include "logger.hpp"
 #include <functional>
 #include <queue>
@@ -1130,6 +1132,79 @@ bool verifier::learn_invariant( std::span< const literal > u_span )
     return true;
 }
 
+int verifier::check_certificate()
+{
+    const auto i = _converged_level;
+
+    if ( i < 1 )
+        return 0;
+
+    auto failures = 0;
+
+    for ( int j = i; j <= depth(); ++j )
+    {
+        for ( const auto& a : _trace_blocked_arrows[ j ] )
+        {
+            const auto identity = !excludes_identity( a.c.literals(), a.d.literals(), a.p.literals() );
+            const auto edge = has_edge( a.c.literals(), a.d.literals(), a.p.literals(), true );
+            const auto middle = has_middle_point( a.c.literals(), a.d.literals(), i + 1 <= depth() ? i + 1 : depth(),
+                                                  a.p.literals(), true );
+
+            if ( identity || edge || middle )
+            {
+                ++failures;
+                logger::log_line_loud( "Certificate: arrow at level {} fails (identity {}, edge {}, middle point {}): "
+                                       "c = {}, d = {}, |p| = {}", j, identity, edge, middle, a.c.to_string(),
+                                       a.d.to_string(), a.p.literals().size() );
+            }
+        }
+    }
+
+    if ( _error_solver.query().assume( activators_from( i ) ).is_sat() )
+    {
+        ++failures;
+        logger::log_line_loud( "Certificate: the error is reachable with TF[ {} ]", i );
+    }
+
+    logger::log_line_loud( "Certificate at level {} (depth {}): {} failures", i, depth(), failures );
+    return failures;
+}
+
+int verifier::check_invariant() const
+{
+    auto init = solver{};
+    init.assert_formula( _system->init() );
+
+    auto step = solver{};
+    step.assert_formula( _system->trans() );
+
+    for ( const auto& clause : _invariant )
+        step.assert_formula( cnf_formula::clause( clause ) );
+
+    auto failures = 0;
+
+    for ( const auto& clause : _invariant )
+    {
+        auto negated = std::vector< literal >{};
+
+        for ( const auto lit : clause )
+            negated.push_back( !lit );
+
+        const auto initial = init.query().assume( negated ).is_sat();
+        const auto preserved = !step.query().assume( shift_literals( _system->state_vars(), _system->next_state_vars(),
+                                                                     negated ) ).is_sat();
+
+        if ( initial || !preserved )
+        {
+            ++failures;
+            logger::log_line_loud( "Invariant clause {} fails: {}{}", cube{ negated, is_sorted }.to_string(),
+                                   initial ? "initially " : "", preserved ? "" : "not preserved" );
+        }
+    }
+
+    return failures;
+}
+
 // Constrain every copy of the state variables in every solver by the clause.
 void verifier::add_invariant( std::span< const literal > clause )
 {
@@ -2253,13 +2328,17 @@ auto verifier::generalize_from_core( std::span< const literal > s, std::span< co
         {
             insert_sorted( d, !*diff2 );
         }
-        else
+        else if ( const auto diff3 = find_conflict_sorted( s, t ); diff3.has_value() )
         {
-            const auto diff3 = find_conflict_sorted( s, t );
-            assert( diff3.has_value() );
-
             insert_sorted( c, *diff3 );
             insert_sorted( d, !*diff3 );
+        }
+        else
+        {
+            // (s, t, p_full) excludes identity pairs only by signals that do
+            // so together (e.g. a threshold reached in just one state), so
+            // keep all of them.
+            p.assign( p_full.begin(), p_full.end() );
         }
     }
 
@@ -2382,6 +2461,36 @@ std::optional< literal > verifier::identity_breaker( std::span< const literal > 
 
 void verifier::block_arrow_at( cube c, cube d, cube p, int level, int start_from /* = 1 */ )
 {
+    // A literal of variable 0 would end the blocking clause early in the
+    // solver (and block too much), so refuse it in all builds.
+    for ( const auto* part : { &c, &d, &p } )
+    {
+        if ( std::ranges::any_of( part->literals(), []( literal l ){ return l.var().id() == 0; } ) )
+        {
+            std::fprintf( stderr, "pdrtpa: internal error: invalid literal in a blocked arrow\n" );
+            std::abort();
+        }
+    }
+
+    // Optional check (environment variable PDRTPA_CHECK_ARROWS): the arrow
+    // must be relative, i.e. exclude identity pairs, one-step edges and
+    // middle points of the level below.
+    static const auto check_arrows = std::getenv( "PDRTPA_CHECK_ARROWS" ) != nullptr;
+
+    if ( check_arrows )
+    {
+        const auto identity = !excludes_identity( c.literals(), d.literals(), p.literals() );
+        const auto edge = has_edge( c.literals(), d.literals(), p.literals(), true );
+        const auto middle = has_middle_point( c.literals(), d.literals(), level, p.literals(), true );
+
+        if ( identity || edge || middle )
+        {
+            std::fprintf( stderr, "Arrow at level %d is not relative (identity %d, edge %d, middle point %d): c = %s, d = %s\n",
+                          level, identity, edge, middle, c.to_string().c_str(), d.to_string().c_str() );
+            std::abort();
+        }
+    }
+
     assert( 1 <= level && level <= depth() );
     assert( 1 <= start_from && start_from <= level );
     assert( is_state_cube( c.literals() ) );
@@ -2575,7 +2684,10 @@ bool verifier::propagate()
         // The error must also be unreachable with TF[ i ]; with root slack,
         // that was checked only for levels below the previous depth.
         if ( _trace_blocked_arrows[ i ].empty() && ( !_options.root_slack || i < depth() - 1 ) )
+        {
+            _converged_level = i;
             return true;
+        }
     }
 
     log_trace_content();

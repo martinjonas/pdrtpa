@@ -574,5 +574,17 @@ public:
     // returned by run(), if any.
     [[nodiscard]] const std::vector< literal >& counterexample_initial_state() const { return _cex_initial_state; }
 
+    // Check the learned state invariant from scratch: every clause holds
+    // initially and is preserved by T assuming all clauses. Returns the
+    // number of failing clauses.
+    [[nodiscard]] int check_invariant() const;
+
+    // Check the certificate of a safe result at the converged level i:
+    // every arrow at levels >= i excludes identity, edges and middle points
+    // of TF[ i ] o TF[ i ], and TF[ i ] excludes the error. Returns the
+    // number of failures (logged).
+    [[nodiscard]] int check_certificate();
+    int _converged_level = -1;
+
     void log_stats() const;
 };
