@@ -13,6 +13,17 @@
 // for lemmas (e.g. equalities of prefixes of two copies of a word), so a
 // missing or wrongly ordered bit can make lemmas less useful, but never
 // affects correctness.
+// A candidate relation between two state variables that simulation did not
+// disprove: y = x (xor negated) in the same state (delay 0), or y' = x (xor
+// negated) one step later (delay 1).
+struct bit_pair
+{
+    variable x;
+    variable y;
+    bool negated;
+    int delay;
+};
+
 struct word
 {
     std::string name;
@@ -68,6 +79,8 @@ class transition_system
     std::vector< std::optional< bool > > _latch_resets;
     std::vector< std::optional< variable > > _latch_vars;
 
+    std::vector< bit_pair > _bit_pairs;
+
 public:
     transition_system( variable_range input_vars, variable_range state_vars, variable_range next_state_vars,
                        variable_range aux_vars, std::vector< bool > init_cube, cnf_formula init,
@@ -95,6 +108,8 @@ public:
     [[nodiscard]] const std::vector< word >& words() const { return _words; }
     [[nodiscard]] const std::vector< std::optional< bool > >& latch_resets() const { return _latch_resets; }
     [[nodiscard]] const std::vector< std::optional< variable > >& latch_vars() const { return _latch_vars; }
+    [[nodiscard]] const std::vector< bit_pair >& bit_pairs() const { return _bit_pairs; }
+    void set_bit_pairs( std::vector< bit_pair > pairs ) { _bit_pairs = std::move( pairs ); }
 
     // Returns the type of the variable and its position within the respective
     // variable range.

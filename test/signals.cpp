@@ -235,3 +235,38 @@ TEST_CASE( "Threshold signals agree with comparison and subtraction" )
         }
     }
 }
+
+TEST_CASE( "Pair signals agree with their definition" )
+{
+    auto store = variable_store{};
+    const auto a = store.make_range( 2 ); // x = 0, y = 1
+    const auto b = store.make_range( 2 );
+
+    const auto pairs = std::vector< bit_pair >{ { a.nth( 0 ), a.nth( 1 ), false, 0 }, { a.nth( 0 ), a.nth( 1 ), true, 1 } };
+    const auto sigs = relational_signals{ {}, false, pairs };
+
+    REQUIRE( sigs.size() == 3 ); // pair_a, pair_b of the first, pair_ab of the second
+
+    const auto range = store.make_range( sigs.size() );
+    const auto defs = sigs.define( range, []( variable v ){ return v; },
+                                   [ & ]( variable v ){ return b.nth( a.offset( v ) ); } );
+
+    for ( int m = 0; m < 16; ++m )
+    {
+        const bool ax = m & 1, ay = m & 2, bx = m & 4, by = m & 8;
+        const auto ca = std::vector< literal >{ literal{ a.nth( 0 ), ax }, literal{ a.nth( 1 ), ay } };
+        const auto cb = std::vector< literal >{ literal{ a.nth( 0 ), bx }, literal{ a.nth( 1 ), by } };
+
+        auto slv = solver{};
+        slv.assert_formula( defs );
+        REQUIRE( slv.query().assume( ca ).assume( std::vector< literal >{ literal{ b.nth( 0 ), bx }, literal{ b.nth( 1 ), by } } ).is_sat() );
+
+        const auto expected = std::vector< bool >{ ay == ax, by == bx, by == !ax };
+
+        for ( int k = 0; k < sigs.size(); ++k )
+        {
+            REQUIRE( sigs.evaluate( k, ca, cb ) == std::optional< bool >{ expected[ k ] } );
+            REQUIRE( slv.is_true_in_model( range.nth( k ) ) == expected[ k ] );
+        }
+    }
+}

@@ -114,6 +114,15 @@ struct verifier_options
     // Has no effect on systems without words.
     bool signals = false;
 
+    // With signals, every state variable that is not a bit of a word is a
+    // word of its own (its signal: the bit does not change), so that systems
+    // without words get signals too.
+    bool bit_signals = false;
+
+    // With signals, relations between pairs of state variables that random
+    // simulation did not disprove (y = x, y' = x, possibly negated).
+    bool bit_pairs = false;
+
     // With signals, also use the bits of the difference x' - x of every word
     // and equalities of the differences of words of the same width.
     bool difference_signals = false;

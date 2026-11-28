@@ -5,6 +5,8 @@
 #include <map>
 #include <limits>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <unordered_map>
 #include <cstdint>
@@ -536,6 +538,323 @@ void detect_thresholds( const context& ctx, std::vector< word >& words )
     }
 }
 
+// Candidate relations between latches that random simulation does not
+// disprove (64 lanes from the initial states, random inputs and values of
+// uninitialized latches): y = x (xor negated) in all simulated states, and
+// y' = x (xor negated) in all simulated steps. Latches are grouped by
+// signatures normalized for polarity, and only pairs with the representative
+// of a group are taken (linearly many instead of quadratically). Latches whose
+// value never changes are left out. Simulation only rules pairs out; the
+// signals built from the remaining ones are exact relations.
+std::vector< bit_pair > simulate_bit_pairs( const context& ctx )
+{
+    const auto& aig = *ctx.preprocessed_aiger.aig;
+    constexpr std::size_t max_work = 20'000'000;
+    constexpr int max_steps = 64;
+    const auto steps = static_cast< int >( std::min< std::size_t >( max_steps,
+        max_work / std::max< std::size_t >( 1, aig.num_ands + aig.num_latches ) ) );
+
+    if ( steps < 4 || aig.num_latches < 2 )
+        return {};
+
+    auto rng = std::mt19937_64{ 2 };
+    auto values = std::vector< std::uint64_t >( aig.maxvar + 1, 0 );
+    const auto get = [ & ]( unsigned lit )
+    {
+        const auto v = values[ aiger_lit2var( lit ) ];
+        return aiger_sign( lit ) ? ~v : v;
+    };
+
+    const auto n = aig.num_latches;
+    auto current = std::vector< std::uint64_t >( n );
+
+    for ( auto i = 0u; i < n; ++i )
+    {
+        const auto reset = aig.latches[ i ].reset;
+        current[ i ] = reset == aiger_false ? 0 : reset == aiger_true ? ~std::uint64_t{ 0 } : rng();
+    }
+
+    // Per latch: its values at steps 0 .. steps (history), for signatures.
+    auto history = std::vector< std::vector< std::uint64_t > >( n );
+
+    for ( int step = 0; step <= steps; ++step )
+    {
+        for ( auto i = 0u; i < n; ++i )
+            history[ i ].push_back( current[ i ] );
+
+        if ( step == steps )
+            break;
+
+        for ( auto i = 0u; i < aig.num_inputs; ++i )
+            values[ aiger_lit2var( aig.inputs[ i ].lit ) ] = rng();
+        for ( auto i = 0u; i < n; ++i )
+            values[ aiger_lit2var( aig.latches[ i ].lit ) ] = current[ i ];
+        for ( auto i = 0u; i < aig.num_ands; ++i )
+            values[ aiger_lit2var( aig.ands[ i ].lhs ) ] = get( aig.ands[ i ].rhs0 ) & get( aig.ands[ i ].rhs1 );
+        for ( auto i = 0u; i < n; ++i )
+            current[ i ] = get( aig.latches[ i ].next );
+    }
+
+    // Signature of values at steps first .. last, normalized so that lane 0
+    // of the first step is 0; returns ( hash, flipped ).
+    const auto signature = [ & ]( unsigned i, int first, int last )
+    {
+        const auto flip = ( history[ i ][ first ] & 1 ) != 0;
+        auto hash = std::uint64_t{ 1469598103934665603ull };
+
+        for ( int t = first; t <= last; ++t )
+        {
+            const auto v = flip ? ~history[ i ][ t ] : history[ i ][ t ];
+            hash = ( hash ^ v ) * 1099511628211ull;
+            hash ^= hash >> 29;
+        }
+
+        return std::pair{ hash, flip };
+    };
+
+    const auto changes = [ & ]( unsigned i )
+    {
+        for ( int t = 1; t <= steps; ++t )
+            if ( history[ i ][ t ] != history[ i ][ 0 ] )
+                return true;
+        return std::ranges::any_of( history[ i ], []( std::uint64_t v ){ return v != 0 && v != ~std::uint64_t{ 0 }; } );
+    };
+
+    auto var_of = std::vector< std::optional< variable > >( n );
+    for ( auto i = 0u; i < n; ++i )
+        if ( const auto it = ctx.state_vars_table.find( aig.latches[ i ].lit ); it != ctx.state_vars_table.end() )
+            var_of[ i ] = it->second;
+
+    auto pairs = std::vector< bit_pair >{};
+
+    // Delay 0: groups of equal (or complementary) signatures over all steps.
+    auto groups = std::unordered_map< std::uint64_t, std::pair< unsigned, bool > >{};
+
+    for ( auto i = 0u; i < n; ++i )
+    {
+        if ( !var_of[ i ] || !changes( i ) )
+            continue;
+
+        const auto [ hash, flip ] = signature( i, 0, steps );
+        const auto [ it, inserted ] = groups.try_emplace( hash, i, flip );
+
+        if ( !inserted )
+            pairs.push_back( { *var_of[ it->second.first ], *var_of[ i ], it->second.second != flip, 0 } );
+    }
+
+    // Delay 1: y at steps 1 .. steps against x at steps 0 .. steps - 1.
+    auto earlier = std::unordered_map< std::uint64_t, std::vector< std::pair< unsigned, bool > > >{};
+
+    for ( auto i = 0u; i < n; ++i )
+        if ( var_of[ i ] && changes( i ) )
+            earlier[ signature( i, 0, steps - 1 ).first ].emplace_back( i, signature( i, 0, steps - 1 ).second );
+
+    for ( auto j = 0u; j < n; ++j )
+    {
+        if ( !var_of[ j ] || !changes( j ) )
+            continue;
+
+        const auto [ hash, flip ] = signature( j, 1, steps );
+
+        if ( const auto it = earlier.find( hash ); it != earlier.end() )
+        {
+            auto taken = 0;
+
+            for ( const auto& [ i, xflip ] : it->second )
+            {
+                if ( i == j || ++taken > 2 )
+                    continue;
+
+                pairs.push_back( { *var_of[ i ], *var_of[ j ], xflip != flip, 1 } );
+            }
+        }
+    }
+
+    return pairs;
+}
+
+// Analysis (environment variable PDRTPA_ANALYZE_SIGNALS): how many of the
+// quadratically many signals of pairs could random simulation rule out?
+// Simulation starts in random states (frames over-approximate paths from all
+// states), and for every threshold also with the word just below it. A pair
+// of words is kept if some simulated path of 1 .. 32 steps changes both by
+// the same nonzero difference (cross signals), a (threshold, word) pair if
+// some path crossing the threshold changes the word by w' - K != 0 (offset
+// signals).
+void analyze_word_signals( const context& ctx, const std::vector< word >& words )
+{
+    const auto& aig = *ctx.preprocessed_aiger.aig;
+    constexpr int steps = 32;
+    auto rng = std::mt19937_64{ 3 };
+
+    auto lit_of = std::unordered_map< int, unsigned >{};
+    for ( const auto& [ lit, var ] : ctx.state_vars_table )
+        lit_of.emplace( var.id(), lit );
+
+    auto latch_index = std::unordered_map< unsigned, unsigned >{};
+    for ( auto i = 0u; i < aig.num_latches; ++i )
+        latch_index.emplace( aig.latches[ i ].lit, i );
+
+    auto values = std::vector< std::uint64_t >( aig.maxvar + 1, 0 );
+    const auto get = [ & ]( unsigned lit )
+    {
+        const auto v = values[ aiger_lit2var( lit ) ];
+        return aiger_sign( lit ) ? ~v : v;
+    };
+
+    // Word values: trace[ run ][ step ][ word ][ lane ].
+    using trace = std::vector< std::vector< std::array< std::uint64_t, 64 > > >;
+
+    const auto simulate = [ & ]( int forced_word, std::uint64_t below ) -> trace
+    {
+        auto current = std::vector< std::uint64_t >( aig.num_latches );
+        for ( auto& v : current )
+            v = rng();
+
+        if ( forced_word >= 0 )
+        {
+            // Lanes start with the word at below - 1 - r for small r.
+            const auto& bits = words[ forced_word ].bits;
+            const auto n = static_cast< int >( bits.size() );
+
+            for ( int lane = 0; lane < 64; ++lane )
+            {
+                const auto value = below - 1 - ( rng() % 16 );
+
+                for ( int p = 0; p < n; ++p )
+                {
+                    const auto i = latch_index.at( lit_of.at( bits[ p ].id() ) );
+                    const auto bit = ( value >> ( n - 1 - p ) ) & 1;
+                    current[ i ] = ( current[ i ] & ~( std::uint64_t{ 1 } << lane ) ) | ( bit << lane );
+                }
+            }
+        }
+
+        auto result = trace( steps + 1, std::vector< std::array< std::uint64_t, 64 > >( words.size() ) );
+
+        for ( int step = 0; step <= steps; ++step )
+        {
+            for ( std::size_t w = 0; w < words.size(); ++w )
+            {
+                const auto& bits = words[ w ].bits;
+                const auto n = static_cast< int >( bits.size() );
+
+                for ( int lane = 0; lane < 64; ++lane )
+                {
+                    auto value = std::uint64_t{ 0 };
+
+                    for ( int p = 0; p < n; ++p )
+                    {
+                        const auto i = latch_index.at( lit_of.at( bits[ p ].id() ) );
+                        value = ( value << 1 ) | ( ( current[ i ] >> lane ) & 1 );
+                    }
+
+                    result[ step ][ w ][ lane ] = value;
+                }
+            }
+
+            if ( step == steps )
+                break;
+
+            for ( auto i = 0u; i < aig.num_inputs; ++i )
+                values[ aiger_lit2var( aig.inputs[ i ].lit ) ] = rng();
+            for ( auto i = 0u; i < aig.num_latches; ++i )
+                values[ aiger_lit2var( aig.latches[ i ].lit ) ] = current[ i ];
+            for ( auto i = 0u; i < aig.num_ands; ++i )
+                values[ aiger_lit2var( aig.ands[ i ].lhs ) ] = get( aig.ands[ i ].rhs0 ) & get( aig.ands[ i ].rhs1 );
+            for ( auto i = 0u; i < aig.num_latches; ++i )
+                current[ i ] = get( aig.latches[ i ].next );
+        }
+
+        return result;
+    };
+
+    const auto usable = [ & ]( const word& w ){ return w.bits.size() <= 63 && std::ranges::all_of( w.bits,
+        [ & ]( variable v ){ return lit_of.contains( v.id() ); } ); };
+
+    if ( !std::ranges::all_of( words, usable ) )
+    {
+        std::fprintf( stderr, "analysis: words not usable\n" );
+        return;
+    }
+
+    const auto mask = [ & ]( std::size_t w ){ return ( std::uint64_t{ 1 } << words[ w ].bits.size() ) - 1; };
+    const auto random_runs = std::vector< trace >{ simulate( -1, 0 ), simulate( -1, 0 ) };
+
+    // Cross pairs.
+    auto cross_total = 0, cross_kept = 0, cross_signals = 0, cross_kept_signals = 0;
+
+    for ( std::size_t w = 0; w < words.size(); ++w )
+    {
+        for ( std::size_t v = w + 1; v < words.size(); ++v )
+        {
+            if ( words[ w ].bits.size() != words[ v ].bits.size() )
+                continue;
+
+            ++cross_total;
+            cross_signals += 2 * static_cast< int >( words[ w ].bits.size() );
+            auto kept = false;
+
+            for ( const auto& run : random_runs )
+                for ( int t = 0; t < steps && !kept; ++t )
+                    for ( int k = 1; t + k <= steps && !kept; ++k )
+                        for ( int lane = 0; lane < 64 && !kept; ++lane )
+                        {
+                            const auto dw = ( run[ t + k ][ w ][ lane ] - run[ t ][ w ][ lane ] ) & mask( w );
+                            const auto dv = ( run[ t + k ][ v ][ lane ] - run[ t ][ v ][ lane ] ) & mask( v );
+                            kept = dw != 0 && dw == dv;
+                        }
+
+            if ( kept )
+            {
+                ++cross_kept;
+                cross_kept_signals += 2 * static_cast< int >( words[ w ].bits.size() );
+            }
+        }
+    }
+
+    // Offset pairs (threshold of w, other word v of the same width).
+    auto offset_total = 0, offset_kept = 0, threshold_count = 0, per_word = 0;
+
+    for ( std::size_t w = 0; w < words.size(); ++w )
+    {
+        per_word += 4 * static_cast< int >( words[ w ].bits.size() );
+
+        for ( const auto value : words[ w ].thresholds )
+        {
+            ++threshold_count;
+            const auto run = simulate( static_cast< int >( w ), value );
+
+            for ( std::size_t v = 0; v < words.size(); ++v )
+            {
+                if ( v == w || words[ v ].bits.size() != words[ w ].bits.size() )
+                    continue;
+
+                ++offset_total;
+                auto kept = false;
+
+                for ( int t = 0; t < steps && !kept; ++t )
+                    for ( int k = 1; t + k <= steps && !kept; ++k )
+                        for ( int lane = 0; lane < 64 && !kept; ++lane )
+                        {
+                            const auto a = run[ t ][ w ][ lane ];
+                            const auto b = run[ t + k ][ w ][ lane ];
+                            const auto dv = ( run[ t + k ][ v ][ lane ] - run[ t ][ v ][ lane ] ) & mask( v );
+                            kept = a < value && value <= b && dv != 0 && dv == ( ( b - value ) & mask( w ) );
+                        }
+
+                offset_kept += kept ? 1 : 0;
+            }
+        }
+    }
+
+    const auto width = words.empty() ? 0 : static_cast< int >( words[ 0 ].bits.size() );
+    std::fprintf( stderr, "analysis: %zu words, %d thresholds; per-word signals %d; cross pairs %d -> %d kept "
+                  "(signals %d -> %d); offset pairs %d -> %d kept (signals %d -> %d)\n", words.size(),
+                  threshold_count, per_word, cross_total, cross_kept, cross_signals, cross_kept_signals,
+                  offset_total, offset_kept, offset_total * 2 * width, offset_kept * 2 * width );
+}
+
 std::vector< word > build_words( const context& ctx )
 {
     const auto& aig = *ctx.preprocessed_aiger.aig;
@@ -589,6 +908,9 @@ std::vector< word > build_words( const context& ctx )
     }
 
     detect_thresholds( ctx, words );
+
+    if ( std::getenv( "PDRTPA_ANALYZE_SIGNALS" ) != nullptr )
+        analyze_word_signals( ctx, words );
 
     return words;
 }
@@ -699,12 +1021,14 @@ transition_system build_from_context( const context& ctx )
             latch_vars.emplace_back();
     }
 
-    return transition_system
+    auto system = transition_system
     {
         ctx.input_vars, ctx.state_vars, ctx.next_state_vars, ctx.and_vars, std::move( initial_cube ),
         build_init( ctx ), build_trans( ctx ), build_error( ctx ), build_words( ctx ),
         std::move( latch_resets ), std::move( latch_vars )
     };
+    system.set_bit_pairs( simulate_bit_pairs( ctx ) );
+    return system;
 }
 
 std::expected< transition_system, std::string > build_from_aiger( variable_store& store, aiger& aig )

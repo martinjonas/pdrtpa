@@ -37,7 +37,11 @@ public:
         at_least_b,         // b( w ) >= K
         offset,             // Bits of b( w ) - K
         offset_equality,    // D^v_i <-> offset_i, for another word v
-        offset_prefix       // Prefixes of the previous
+        offset_prefix,      // Prefixes of the previous
+        // Signals of pairs of state variables (x, y) not disproved by simulation:
+        pair_a,             // a( y ) <-> a( x ) (xor negated), delay 0
+        pair_b,             // b( y ) <-> b( x ) (xor negated), delay 0
+        pair_ab             // b( y ) <-> a( x ) (xor negated), delay 1
     };
 
     struct signal
@@ -47,6 +51,7 @@ public:
         kind type;
         int position; // Of the bit within the word, 0 = most significant
         int threshold = -1; // For signals of thresholds
+        int pair = -1;      // For signals of pairs of state variables
     };
 
     struct threshold
@@ -72,6 +77,7 @@ private:
     std::vector< int > _first_diff; // Index of the first borrow of each word (if any)
     std::vector< word_pair > _pairs;
     std::vector< threshold > _thresholds;
+    std::vector< bit_pair > _bit_pairs;
 
     // The bits of b( w ) - K of a threshold, as far as determined, and
     // whether a( w ) >= K, resp. b( w ) >= K (if determined).
@@ -95,7 +101,10 @@ private:
 
 public:
     relational_signals() = default;
-    explicit relational_signals( std::vector< word > words, bool with_differences = false );
+    explicit relational_signals( std::vector< word > words, bool with_differences = false,
+                                 std::vector< bit_pair > bit_pairs = {} );
+
+    [[nodiscard]] const std::vector< bit_pair >& bit_pairs() const { return _bit_pairs; }
 
     [[nodiscard]] int size() const { return static_cast< int >( _signals.size() ); }
     [[nodiscard]] bool empty() const { return _signals.empty(); }

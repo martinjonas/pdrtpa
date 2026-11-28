@@ -1,5 +1,6 @@
 #include "verifier.hpp"
 #include <numeric>
+#include <unordered_set>
 #include <cstdio>
 #include <cstdlib>
 #include "logger.hpp"
@@ -161,9 +162,25 @@ void verifier::initialize()
 
     auto signal_defs = cnf_formula{}; // Of the pair ( X, X' )
 
-    if ( _options.signals && !_system->words().empty() )
+    auto words = _system->words();
+
+    if ( _options.signals && _options.bit_signals )
     {
-        _signals = relational_signals{ _system->words(), _options.difference_signals };
+        auto in_word = std::unordered_set< int >{};
+
+        for ( const auto& w : words )
+            for ( const auto bit : w.bits )
+                in_word.insert( bit.id() );
+
+        for ( const auto var : _system->state_vars() )
+            if ( !in_word.contains( var.id() ) )
+                words.push_back( word{ std::format( "v{}", var.id() ), { var } } );
+    }
+
+    if ( _options.signals && ( !words.empty() || ( _options.bit_pairs && !_system->bit_pairs().empty() ) ) )
+    {
+        _signals = relational_signals{ words, _options.difference_signals,
+                                       _options.bit_pairs ? _system->bit_pairs() : std::vector< bit_pair >{} };
         _sig_xx = _store->make_range( _signals.size() );
         _sig_xm = _store->make_range( _signals.size() );
         _sig_mx = _store->make_range( _signals.size() );
@@ -174,11 +191,24 @@ void verifier::initialize()
 
         signal_defs = _signals.define( _sig_xx, same, next );
 
+        auto word_bits = std::unordered_set< int >{};
+
         for ( const auto& w : _signals.words() )
-            logger::log_line_loud( "Word {}: variables {} (msb) .. {} (lsb)", w.name, w.bits.front().id(), w.bits.back().id() );
+        {
+            for ( const auto bit : w.bits )
+                word_bits.insert( bit.id() );
+
+            if ( w.bits.size() > 1 )
+                logger::log_line_loud( "Word {}: variables {} (msb) .. {} (lsb)", w.name, w.bits.front().id(), w.bits.back().id() );
+        }
+
+        logger::log_line_loud( "{} pairs of state variables not disproved by simulation ({} of state variables)",
+            _signals.bit_pairs().size(), _system->state_vars().size() );
+        logger::log_line_loud( "{} words, {} of them single bits", _signals.words().size(),
+            std::ranges::count_if( _signals.words(), []( const word& w ){ return w.bits.size() == 1; } ) );
 
         for ( const auto var : _system->state_vars() )
-            if ( std::ranges::none_of( _signals.words(), [ & ]( const word& w ){ return std::ranges::find( w.bits, var ) != w.bits.end(); } ) )
+            if ( !word_bits.contains( var.id() ) )
                 logger::log_line_loud( "Other state variable {}", var.id() );
 
         for ( const auto& t : _signals.thresholds() )
@@ -1827,6 +1857,7 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
     // not translated; instead, the lifted cube keeps all bits of these words
     // from u (its states then evaluate the signals as u does).
     auto fixed_words = std::vector< int >{};
+    auto fixed_vars = std::vector< variable >{};
 
     // Translate signal literals to conditions on u such that the signals
     // hold for u and *every* state of the other cube (which might be
@@ -1843,6 +1874,16 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
         for ( const auto lit : p )
         {
             const auto& sig = _signals.get( _sig_xx.offset( lit.var() ) );
+
+            // Signals of pairs: the lifted cube keeps both variables from u.
+            if ( sig.pair >= 0 )
+            {
+                const auto& bp = _signals.bit_pairs()[ sig.pair ];
+                fixed_vars.push_back( bp.x );
+                fixed_vars.push_back( bp.y );
+                continue;
+            }
+
             const auto& bits = _signals.words()[ sig.word ].bits;
 
             if ( sig.type != relational_signals::kind::equality && sig.type != relational_signals::kind::prefix )
@@ -1926,12 +1967,15 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
             }
         }
 
-        if ( !fixed_words.empty() )
+        if ( !fixed_words.empty() || !fixed_vars.empty() )
         {
             for ( const auto w : fixed_words )
                 for ( const auto bit : _signals.words()[ w ].bits )
                     if ( const auto v = value_of( u, bit ); v.has_value() )
                         insert_sorted( lifted, literal{ bit, *v } );
+            for ( const auto var : fixed_vars )
+                if ( const auto v = value_of( u, var ); v.has_value() )
+                    insert_sorted( lifted, literal{ var, *v } );
             return;
         }
 
@@ -1948,6 +1992,7 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
                 literals.assign( a.d.literals().begin(), a.d.literals().end() );
                 disjunctions.clear();
                 fixed_words.clear();
+                fixed_vars.clear();
 
                 if ( add_signal_conditions( a.p.literals(), s.literals() ) )
                     avoid();
@@ -1958,6 +2003,7 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
                 literals.assign( a.c.literals().begin(), a.c.literals().end() );
                 disjunctions.clear();
                 fixed_words.clear();
+                fixed_vars.clear();
 
                 if ( add_signal_conditions( a.p.literals(), t.literals() ) )
                     avoid();
@@ -2046,6 +2092,8 @@ auto verifier::generalize_blocked_arrow( std::span< const literal > s, std::span
 
     // Try to replace the bits of each word in c and d by the word's signals:
     // cores rarely contain signals, since they are implied by the bits.
+    auto single_bit_attempts = 0;
+
     for ( int w = 0; w < static_cast< int >( _signals.words().size() ); ++w )
     {
         const auto& bits = _signals.words()[ w ].bits;
@@ -2059,6 +2107,18 @@ auto verifier::generalize_blocked_arrow( std::span< const literal > s, std::span
         if ( std::ranges::none_of( c, on_word ) && std::ranges::none_of( d, on_word ) )
             continue;
 
+        // A single bit is abstracted only if c and d fix it to the same value
+        // (then "the bit does not change" replaces both), for a bounded
+        // number of bits per arrow (systems without words have many).
+        if ( bits.size() == 1 )
+        {
+            const auto in_c = std::ranges::find_if( c, on_word );
+            const auto in_d = std::ranges::find_if( d, on_word );
+
+            if ( in_c == c.end() || in_d == d.end() || *in_c != *in_d || ++single_bit_attempts > 16 )
+                continue;
+        }
+
         auto new_c = c;
         auto new_d = d;
 
@@ -2071,13 +2131,26 @@ auto verifier::generalize_blocked_arrow( std::span< const literal > s, std::span
                    !has_middle_point( new_c, new_d, level, new_p );
         };
 
-        // The value of the equality of the bit at the position in p_full.
+        // The values of the signals of the word: in p_full, except for
+        // single-bit words, whose signals are evaluated here.
+        auto word_values = std::vector< literal >{};
+
+        if ( bits.size() == 1 )
+        {
+            for ( const auto k : { _signals.equality_index( w, 0 ), _signals.prefix_index( w, 0 ) } )
+                if ( const auto v = _signals.evaluate( k, s, t ); v.has_value() )
+                    insert_sorted( word_values, literal{ _sig_xx.nth( k ), *v } );
+        }
+
+        const auto& values = bits.size() == 1 ? word_values : p_full;
+
+        // The value of the equality of the bit at the position.
         const auto equal_at = [ & ]( int position ) -> std::optional< bool >
         {
             const auto var = _sig_xx.nth( _signals.equality_index( w, position ) );
-            const auto it = std::ranges::lower_bound( p_full, literal{ var, false }, cube_literal_lt );
+            const auto it = std::ranges::lower_bound( values, literal{ var, false }, cube_literal_lt );
 
-            if ( it == p_full.end() || it->var() != var )
+            if ( it == values.end() || it->var() != var )
                 return {};
 
             return it->positive();
@@ -2162,7 +2235,7 @@ auto verifier::generalize_blocked_arrow( std::span< const literal > s, std::span
         // Otherwise, all the equalities and prefixes of the word.
         auto new_p = p;
 
-        for ( const auto lit : p_full )
+        for ( const auto lit : values )
             if ( signal_of_kind( lit, relational_signals::kind::equality ) ||
                  signal_of_kind( lit, relational_signals::kind::prefix ) )
                 insert_sorted( new_p, lit );
@@ -2289,15 +2362,20 @@ auto verifier::generalize_from_core( std::span< const literal > s, std::span< co
         w = last_witness( 0 );
 
         if ( const auto c_conflict = find_conflict_sorted( s, w.s ); c_conflict.has_value() )
-        {
             insert_sorted( c, *c_conflict );
-        }
+        else if ( const auto d_conflict = find_conflict_sorted( t, w.t ); d_conflict.has_value() )
+            insert_sorted( d, *d_conflict );
+        else if ( const auto p_conflict = signal_conflict( p_full, p, w ); p_conflict.has_value() )
+            insert_sorted( p, *p_conflict );
         else
         {
-            const auto d_conflict = find_conflict_sorted( t, w.t );
-
-            assert( d_conflict.has_value() );
-            insert_sorted( d, *d_conflict );
+            // s and t need not be complete (e.g. after word abstraction), and
+            // the edge differs from them in nothing determined: fall back to
+            // the whole of them, which has no edge.
+            c.assign( s.begin(), s.end() );
+            d.assign( t.begin(), t.end() );
+            p.assign( p_full.begin(), p_full.end() );
+            break;
         }
     }
 
@@ -2360,7 +2438,18 @@ std::vector< literal > verifier::signal_values( std::span< const literal > s, st
     if ( _signals.empty() )
         return {};
 
-    return _signals.evaluate_all( _sig_xx, s, t );
+    // Signals of single-bit words are left out: they are numerous on systems
+    // without words, and only the word abstraction of generalization uses
+    // them (evaluating them itself).
+    auto values = _signals.evaluate_all( _sig_xx, s, t );
+
+    std::erase_if( values, [ & ]( literal lit )
+    {
+        const auto& sig = _signals.get( _sig_xx.offset( lit.var() ) );
+        return sig.pair < 0 && sig.other_word < 0 && sig.threshold < 0 && _signals.words()[ sig.word ].bits.size() == 1;
+    } );
+
+    return values;
 }
 
 // Is the signal literal false for every pair ( x, x )? Under X' = X,
@@ -2370,8 +2459,8 @@ bool verifier::false_under_identity( literal lit ) const
 {
     const auto type = _signals.get( _sig_xx.offset( lit.var() ) ).type;
 
-    // Signals of thresholds depend on the state itself.
-    if ( _signals.get( _sig_xx.offset( lit.var() ) ).threshold >= 0 )
+    // Signals of thresholds and pairs depend on the state itself.
+    if ( _signals.get( _sig_xx.offset( lit.var() ) ).threshold >= 0 || _signals.get( _sig_xx.offset( lit.var() ) ).pair >= 0 )
         return false;
 
     const auto true_under_identity = type != relational_signals::kind::difference &&

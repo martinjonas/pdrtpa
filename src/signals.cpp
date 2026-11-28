@@ -75,9 +75,22 @@ void define_xor3( cnf_formula& f, literal s, literal x, literal y, literal z )
 
 }
 
-relational_signals::relational_signals( std::vector< word > words, bool with_differences ) :
-    _words{ std::move( words ) }
+relational_signals::relational_signals( std::vector< word > words, bool with_differences,
+                                        std::vector< bit_pair > bit_pairs ) :
+    _words{ std::move( words ) }, _bit_pairs{ std::move( bit_pairs ) }
 {
+    // Pairs first: they do not depend on other signals.
+    for ( int k = 0; k < static_cast< int >( _bit_pairs.size() ); ++k )
+    {
+        if ( _bit_pairs[ k ].delay == 0 )
+        {
+            _signals.push_back( { -1, -1, kind::pair_a, 0, -1, k } );
+            _signals.push_back( { -1, -1, kind::pair_b, 0, -1, k } );
+        }
+        else
+            _signals.push_back( { -1, -1, kind::pair_ab, 0, -1, k } );
+    }
+
     const auto n_words = static_cast< int >( _words.size() );
 
     for ( int w = 0; w < n_words; ++w )
@@ -181,6 +194,16 @@ cnf_formula relational_signals::define( variable_range range, const std::functio
     for ( int k = 0; k < size(); ++k )
     {
         const auto& s = _signals[ k ];
+
+        if ( s.pair >= 0 )
+        {
+            const auto& bp = _bit_pairs[ s.pair ];
+            const auto x = s.type == kind::pair_b ? b( bp.x ) : a( bp.x );
+            const auto y = s.type == kind::pair_a ? a( bp.y ) : b( bp.y );
+            define_equivalence( f, sig( k ), literal{ y }, literal{ x, !bp.negated } );
+            continue;
+        }
+
         const auto n = width( s.word );
 
         switch ( s.type )
@@ -352,6 +375,19 @@ std::optional< bool > relational_signals::evaluate( int k, std::span< const lite
                                                     std::span< const literal > b ) const
 {
     const auto& sig = _signals[ k ];
+
+    if ( sig.pair >= 0 )
+    {
+        const auto& bp = _bit_pairs[ sig.pair ];
+        const auto x = value_in( sig.type == kind::pair_b ? b : a, bp.x );
+        const auto y = value_in( sig.type == kind::pair_a ? a : b, bp.y );
+
+        if ( !x.has_value() || !y.has_value() )
+            return {};
+
+        return *y == ( *x != bp.negated );
+    }
+
     const auto& bits = _words[ sig.word ].bits;
 
     const auto equal = [ & ]( int position ) -> std::optional< bool >
@@ -452,6 +488,19 @@ std::optional< bool > relational_signals::evaluate( int k, std::span< const lite
 std::string relational_signals::name( int k ) const
 {
     const auto& sig = _signals[ k ];
+
+    if ( sig.pair >= 0 )
+    {
+        const auto& bp = _bit_pairs[ sig.pair ];
+        const auto neg = bp.negated ? "~" : "";
+
+        if ( sig.type == kind::pair_a )
+            return std::format( "{}={}{}", bp.y.id(), neg, bp.x.id() );
+        if ( sig.type == kind::pair_b )
+            return std::format( "{}'={}{}'", bp.y.id(), neg, bp.x.id() );
+        return std::format( "{}'={}{}", bp.y.id(), neg, bp.x.id() );
+    }
+
     const auto& w = _words[ sig.word ].name;
 
     switch ( sig.type )
