@@ -378,15 +378,32 @@ context make_context( variable_store& store, const aiger_info& info )
 transition_system build_from_context( const context& ctx )
 {
     auto initial_cube = std::vector< bool >{};
+    auto latch_resets = std::vector< std::optional< bool > >{};
+    auto latch_vars = std::vector< std::optional< variable > >{};
 
     for ( auto i = 0u; i < ctx.preprocessed_aiger.aig->num_latches; ++i )
-        if ( const auto reset = ctx.preprocessed_aiger.aig->latches[ i ].reset; aiger_is_constant( reset ) )
-            initial_cube.push_back( reset == aiger_true );
+    {
+        const auto& latch = ctx.preprocessed_aiger.aig->latches[ i ];
+
+        if ( aiger_is_constant( latch.reset ) )
+        {
+            initial_cube.push_back( latch.reset == aiger_true );
+            latch_resets.emplace_back( latch.reset == aiger_true );
+        }
+        else
+            latch_resets.emplace_back();
+
+        if ( const auto it = ctx.state_vars_table.find( latch.lit ); it != ctx.state_vars_table.end() )
+            latch_vars.emplace_back( it->second );
+        else
+            latch_vars.emplace_back();
+    }
 
     return transition_system
     {
         ctx.input_vars, ctx.state_vars, ctx.next_state_vars, ctx.and_vars, std::move( initial_cube ),
-        build_init( ctx ), build_trans( ctx ), build_error( ctx )
+        build_init( ctx ), build_trans( ctx ), build_error( ctx ),
+        std::move( latch_resets ), std::move( latch_vars )
     };
 }
 

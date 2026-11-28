@@ -814,3 +814,28 @@ TEST_CASE( "Variable that cannot influence the error is removed" )
         check_system( ctx, system );
     }
 }
+
+TEST_CASE( "Reset values and variables of latches" )
+{
+    // Latch 4 is reset to 0, latch 6 is uninitialized (reset to itself),
+    // latch 8 is reset to 1 but not in the cone of the output.
+    auto aig = read_aiger(
+        "aag 6 1 3 1 1\n"
+        "2\n"
+        "4 2 0\n"
+        "6 2 6\n"
+        "8 2 1\n"
+        "10\n"
+        "10 4 6\n" );
+
+    auto store = variable_store{};
+    auto res = build_from_aiger( store, *aig );
+
+    REQUIRE( res.has_value() );
+    REQUIRE( res->latch_resets() == std::vector< std::optional< bool > >{ false, std::nullopt, true } );
+    REQUIRE( res->latch_vars().size() == 3 );
+    REQUIRE( res->latch_vars()[ 0 ].has_value() );
+    REQUIRE( res->latch_vars()[ 1 ].has_value() );
+    REQUIRE( !res->latch_vars()[ 2 ].has_value() );
+    REQUIRE( *res->latch_vars()[ 0 ] != *res->latch_vars()[ 1 ] );
+}

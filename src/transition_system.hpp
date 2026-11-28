@@ -2,6 +2,7 @@
 
 #include "logic.hpp"
 #include <vector>
+#include <optional>
 #include <utility>
 
 enum class var_type
@@ -39,13 +40,24 @@ class transition_system
     cnf_formula _trans;
     cnf_formula _error;
 
+    // For every latch of the original Aiger file (in its order): its reset
+    // value (nothing if it is uninitialized) and its state variable (nothing
+    // if it was removed, e.g. by the cone of influence reduction). Needed to
+    // print the initial state of a counterexample, for which uninitialized
+    // latches need the values chosen by the verifier.
+    std::vector< std::optional< bool > > _latch_resets;
+    std::vector< std::optional< variable > > _latch_vars;
+
 public:
     transition_system( variable_range input_vars, variable_range state_vars, variable_range next_state_vars,
                        variable_range aux_vars, std::vector< bool > init_cube, cnf_formula init,
-                       cnf_formula trans, cnf_formula error ) noexcept
+                       cnf_formula trans, cnf_formula error,
+                       std::vector< std::optional< bool > > latch_resets = {},
+                       std::vector< std::optional< variable > > latch_vars = {} ) noexcept
             : _input_vars{ input_vars }, _state_vars{ state_vars }, _next_state_vars{ next_state_vars },
               _aux_vars{ aux_vars }, _initial_cube( std::move( init_cube ) ), _init{ std::move( init ) },
-              _trans{ std::move( trans ) }, _error{ std::move( error ) }
+              _trans{ std::move( trans ) }, _error{ std::move( error ) },
+              _latch_resets{ std::move( latch_resets ) }, _latch_vars{ std::move( latch_vars ) }
     {
         assert( state_vars.size() == next_state_vars.size() );
     }
@@ -60,6 +72,8 @@ public:
     [[nodiscard]] const cnf_formula& init() const { return _init; }
     [[nodiscard]] const cnf_formula& trans() const { return _trans; }
     [[nodiscard]] const cnf_formula& error() const { return _error; }
+    [[nodiscard]] const std::vector< std::optional< bool > >& latch_resets() const { return _latch_resets; }
+    [[nodiscard]] const std::vector< std::optional< variable > >& latch_vars() const { return _latch_vars; }
 
     // Returns the type of the variable and its position within the respective
     // variable range.
