@@ -220,6 +220,11 @@ private:
     // it hold (-1 for none), or nothing if it failed.
     std::map< std::vector< literal >, std::optional< int > > _family_outcomes;
     std::vector< int > _guard_successes;
+    std::vector< int > _preferred_guards; // Guards consistent with the error states
+
+    // The highest level at which an exact (not necessarily relative) arrow
+    // was blocked by bounded model checking.
+    int _max_exact_level = 0;
 
     // The prefix of init_steps steps in the error solver: copies of the
     // state variables (the last one being X) and of the inputs, and the

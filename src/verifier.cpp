@@ -172,6 +172,13 @@ void verifier::initialize()
 
         signal_defs = _signals.define( _sig_xx, same, next );
 
+        for ( const auto& w : _signals.words() )
+            logger::log_line_loud( "Word {}: variables {} (msb) .. {} (lsb)", w.name, w.bits.front().id(), w.bits.back().id() );
+
+        for ( const auto var : _system->state_vars() )
+            if ( std::ranges::none_of( _signals.words(), [ & ]( const word& w ){ return std::ranges::find( w.bits, var ) != w.bits.end(); } ) )
+                logger::log_line_loud( "Other state variable {}", var.id() );
+
         for ( const auto& t : _signals.thresholds() )
             logger::log_line_loud( "Threshold {} >= {}", _signals.words()[ t.word ].name, t.value );
 
@@ -426,6 +433,32 @@ std::optional< cex_handle > verifier::get_error_cex()
 
             for ( const auto in : _prefix_inputs )
                 _prefix_rows.push_back( shift_literals( in, _system->input_vars(), _error_solver.get_model( in ) ) );
+        }
+
+        if ( _options.debug_families )
+        {
+            auto line = std::string{};
+
+            for ( const auto var : _system->state_vars() )
+                if ( !_bit_position.contains( var.id() ) )
+                    line += std::format( "{}={}/{} ", var.id(), _error_solver.is_true_in_model( var ) ? 1 : 0,
+                        _error_solver.is_true_in_model( _system->next_state_vars().nth( _system->state_vars().offset( var ) ) ) ? 1 : 0 );
+
+            for ( const auto& w : _signals.words() )
+            {
+                auto a = std::uint64_t{ 0 };
+                auto b = std::uint64_t{ 0 };
+
+                for ( const auto bit : w.bits )
+                {
+                    a = 2 * a + ( _error_solver.is_true_in_model( bit ) ? 1 : 0 );
+                    b = 2 * b + ( _error_solver.is_true_in_model( _system->next_state_vars().nth( _system->state_vars().offset( bit ) ) ) ? 1 : 0 );
+                }
+
+                line += std::format( "{}={}/{} ", w.name, a, b );
+            }
+
+            logger::log_line_debug( "root {}: {}", depth(), line );
         }
 
         return _cexes.make( cube{ _error_solver.get_model( _system->state_vars() ), is_sorted },
@@ -790,6 +823,7 @@ std::optional< bool > verifier::solve_by_unrolling( const proof_obligation& po )
     logger::log_line_debug( "{}: c = {} (bmc)", po.level(), cube{ c, is_sorted }.to_string() );
     logger::log_line_debug( "{}  d = {}", std::string( std::to_string( po.level() ).size(), ' '), cube{ d, is_sorted }.to_string() );
 
+    _max_exact_level = std::max( _max_exact_level, po.level() );
     block_arrow_at( cube{ std::move( c ), is_sorted }, cube{ std::move( d ), is_sorted }, cube{}, po.level() );
 
     return false;
@@ -948,15 +982,22 @@ void verifier::seed_families( int level )
 
         if ( guards.size() <= 24 )
         {
-            // Most successful guards first; once some guard worked, only
-            // the two best ones are tried.
+            // Guards consistent with the error states first (most specific
+            // first), then the most successful ones; once some guard
+            // worked, only two of the others are tried.
             _guard_successes.resize( guards.size(), 0 );
-            auto order = std::vector< int >( guards.size() );
-            std::iota( order.begin(), order.end(), 0 );
-            std::ranges::stable_sort( order, std::greater{}, [ & ]( int g ){ return _guard_successes[ g ]; } );
+            auto order = _preferred_guards;
+            auto rest = std::vector< int >{};
+
+            for ( int g = 0; g < static_cast< int >( guards.size() ); ++g )
+                if ( std::ranges::find( order, g ) == order.end() )
+                    rest.push_back( g );
+
+            std::ranges::stable_sort( rest, std::greater{}, [ & ]( int g ){ return _guard_successes[ g ]; } );
+            order.insert( order.end(), rest.begin(), rest.end() );
 
             const auto any_success = std::ranges::any_of( _guard_successes, []( int n ){ return n > 0; } );
-            const auto limit = any_success ? std::min< std::size_t >( 2, order.size() ) : order.size();
+            const auto limit = any_success ? std::min( _preferred_guards.size() + 2, order.size() ) : order.size();
 
             for ( std::size_t i = 0; i < limit; ++i )
             {
@@ -982,6 +1023,19 @@ void verifier::seed_families( int level )
 
     const auto sig = [ & ]( int k, bool positive ){ return literal{ _sig_xx.nth( k ), positive }; };
     const auto& words = _signals.words();
+
+    if ( _preferred_guards.empty() && !guards.empty() )
+    {
+        auto slv = solver{};
+        slv.assert_formula( _system->error() );
+
+        for ( int g = static_cast< int >( guards.size() ) - 1; g >= 0; --g )
+            if ( slv.query().assume( guards[ g ] ).is_sat() )
+                _preferred_guards.push_back( g );
+
+        // Most specific (full assignments) first.
+        std::ranges::stable_sort( _preferred_guards, std::greater{}, [ & ]( int g ){ return guards[ g ].size(); } );
+    }
 
     // The automaton of the monitors (e.g. reset and validity): which full
     // assignments cannot reach which. Guarded families are only relative
@@ -2300,9 +2354,10 @@ bool verifier::propagate()
         // An empty level i means TF[ i ] = TF[ i + 1 ] and thus that TF[ i ]
         // is transitive, provided that every arrow above level i is excluded
         // by the composition of the level below. Arrows blocked by bounded
-        // model checking (at levels <= bmc_levels) are exact but not
-        // necessarily relative, so convergence is only concluded above them.
-        if ( i > _options.bmc_levels && _trace_blocked_arrows[ i ].empty() )
+        // model checking are exact but not necessarily relative, so
+        // convergence is only concluded at and above the highest level
+        // that received one (an arrow at level i itself does not matter).
+        if ( i >= _max_exact_level && _trace_blocked_arrows[ i ].empty() )
             return true;
     }
 
