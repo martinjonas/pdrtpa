@@ -4,6 +4,10 @@
 #include <string_view>
 #include <map>
 #include <limits>
+#include <array>
+#include <random>
+#include <unordered_map>
+#include <cstdint>
 
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 // Pointer arithmetic is unavoidable when working with the C API of Aiger.
@@ -300,6 +304,238 @@ cnf_formula build_trans( const context& ctx )
 // Group state variables into words according to latch names of the form
 // "name[index]". Only words with at least two bits (in the cone of
 // influence) are kept, with bits ordered from the highest index.
+// Find constants K such that some gate depending only on the bits of a word
+// computes ( w >= K ) or its negation, by bit-parallel simulation: 64 binary
+// searches (one per lane) for the point where a gate changes its value, then
+// a check on boundary and random values. This only proposes thresholds; the
+// signals built from them are defined exactly, so a wrong guess is harmless.
+void detect_thresholds( const context& ctx, std::vector< word >& words )
+{
+    const auto& aig = *ctx.preprocessed_aiger.aig;
+
+    if ( words.empty() )
+        return;
+
+    constexpr std::size_t max_work = 200'000'000; // Gate evaluations in total
+    constexpr std::size_t max_per_word = 8;
+    auto work = std::size_t{ 0 };
+
+    // Word and position (0 = most significant) of latch variables.
+    auto bit_of = std::unordered_map< unsigned, std::pair< int, int > >{};
+    auto lit_of = std::unordered_map< int, unsigned >{};
+
+    for ( const auto& [ lit, var ] : ctx.state_vars_table )
+        lit_of.emplace( var.id(), lit );
+
+    for ( int w = 0; w < static_cast< int >( words.size() ); ++w )
+        for ( int i = 0; i < static_cast< int >( words[ w ].bits.size() ); ++i )
+            if ( const auto it = lit_of.find( words[ w ].bits[ i ].id() ); it != lit_of.end() )
+                bit_of.emplace( aiger_lit2var( it->second ), std::pair{ w, i } );
+
+    // Label of every variable: -1 constant, -2 mixed (inputs, other
+    // latches or several words), otherwise the only word it depends on.
+    constexpr int constant = -1;
+    constexpr int mixed = -2;
+    auto label = std::vector< int >( aig.maxvar + 1, mixed );
+    label[ 0 ] = constant;
+
+    for ( auto i = 0u; i < aig.num_latches; ++i )
+    {
+        const auto var = aiger_lit2var( aig.latches[ i ].lit );
+
+        if ( const auto it = bit_of.find( var ); it != bit_of.end() )
+            label[ var ] = it->second.first;
+    }
+
+    for ( auto i = 0u; i < aig.num_ands; ++i )
+    {
+        const auto& g = aig.ands[ i ];
+        const auto l = label[ aiger_lit2var( g.rhs0 ) ];
+        const auto r = label[ aiger_lit2var( g.rhs1 ) ];
+        label[ aiger_lit2var( g.lhs ) ] = l == constant ? r : r == constant ? l : l == r ? l : mixed;
+    }
+
+    // Gates used outside the cone of their word (by gates depending on more,
+    // by latches of other words, or by outputs); the inner gates of a
+    // comparator are not.
+    auto used_outside = std::vector< bool >( aig.maxvar + 1, false );
+
+    const auto use = [ & ]( unsigned lit, int user_label )
+    {
+        const auto var = aiger_lit2var( lit );
+
+        if ( label[ var ] >= 0 && label[ var ] != user_label )
+            used_outside[ var ] = true;
+    };
+
+    for ( auto i = 0u; i < aig.num_ands; ++i )
+    {
+        const auto& g = aig.ands[ i ];
+        use( g.rhs0, label[ aiger_lit2var( g.lhs ) ] );
+        use( g.rhs1, label[ aiger_lit2var( g.lhs ) ] );
+    }
+
+    for ( auto i = 0u; i < aig.num_latches; ++i )
+    {
+        const auto it = bit_of.find( aiger_lit2var( aig.latches[ i ].lit ) );
+        use( aig.latches[ i ].next, it == bit_of.end() ? mixed : it->second.first );
+    }
+
+    for ( auto i = 0u; i < aig.num_outputs; ++i )
+        use( aig.outputs[ i ].lit, mixed );
+    for ( auto i = 0u; i < aig.num_bad; ++i )
+        use( aig.bad[ i ].lit, mixed );
+    for ( auto i = 0u; i < aig.num_constraints; ++i )
+        use( aig.constraints[ i ].lit, mixed );
+
+    auto values = std::vector< std::uint64_t >( aig.maxvar + 1 );
+
+    const auto simulate = [ & ]( int w, const std::array< std::uint64_t, 64 >& lanes )
+    {
+        std::ranges::fill( values, 0 );
+        const auto n = static_cast< int >( words[ w ].bits.size() );
+
+        for ( const auto& [ var, pos ] : bit_of )
+        {
+            if ( pos.first != w )
+                continue;
+
+            auto v = std::uint64_t{ 0 };
+
+            for ( int j = 0; j < 64; ++j )
+                v |= ( ( lanes[ j ] >> ( n - 1 - pos.second ) ) & 1 ) << j;
+
+            values[ var ] = v;
+        }
+
+        const auto get = [ & ]( unsigned lit )
+        {
+            const auto v = values[ aiger_lit2var( lit ) ];
+            return aiger_sign( lit ) ? ~v : v;
+        };
+
+        for ( auto i = 0u; i < aig.num_ands; ++i )
+        {
+            const auto& g = aig.ands[ i ];
+            values[ aiger_lit2var( g.lhs ) ] = get( g.rhs0 ) & get( g.rhs1 );
+        }
+
+        work += aig.num_ands;
+    };
+
+    auto rng = std::mt19937_64{ 1 };
+
+    for ( int w = 0; w < static_cast< int >( words.size() ); ++w )
+    {
+        const auto n = static_cast< int >( words[ w ].bits.size() );
+
+        if ( n < 2 || n > 63 )
+            continue;
+
+        const auto max = ( std::uint64_t{ 1 } << n ) - 1;
+        auto gates = std::vector< unsigned >{};
+
+        for ( auto i = 0u; i < aig.num_ands; ++i )
+            if ( const auto var = aiger_lit2var( aig.ands[ i ].lhs ); label[ var ] == w && used_outside[ var ] )
+                gates.push_back( var );
+
+        auto found = std::vector< std::uint64_t >{};
+
+        for ( std::size_t first = 0; first < gates.size() && work < max_work; first += 64 )
+        {
+            const auto count = std::min< std::size_t >( 64, gates.size() - first );
+            auto lanes = std::array< std::uint64_t, 64 >{};
+            lanes.fill( 0 );
+
+            // Values at 0 and at the maximum.
+            simulate( w, lanes );
+            auto at_zero = std::array< bool, 64 >{};
+
+            for ( std::size_t j = 0; j < count; ++j )
+                at_zero[ j ] = ( ( values[ gates[ first + j ] ] >> j ) & 1 ) != 0;
+
+            lanes.fill( max );
+            simulate( w, lanes );
+            auto monotone = std::array< bool, 64 >{};
+
+            for ( std::size_t j = 0; j < count; ++j )
+                monotone[ j ] = ( ( ( values[ gates[ first + j ] ] >> j ) & 1 ) != 0 ) != at_zero[ j ];
+
+            // Binary search for the smallest value with the value at max.
+            auto lo = std::array< std::uint64_t, 64 >{}; // Has the value at 0
+            auto hi = std::array< std::uint64_t, 64 >{}; // Has the value at max
+            lo.fill( 0 );
+            hi.fill( max );
+
+            for ( int step = 0; step < n; ++step )
+            {
+                for ( int j = 0; j < 64; ++j )
+                    lanes[ j ] = lo[ j ] + ( hi[ j ] - lo[ j ] ) / 2;
+
+                simulate( w, lanes );
+
+                for ( std::size_t j = 0; j < count; ++j )
+                {
+                    const auto v = ( ( values[ gates[ first + j ] ] >> j ) & 1 ) != 0;
+
+                    if ( v == at_zero[ j ] )
+                        lo[ j ] = lanes[ j ];
+                    else
+                        hi[ j ] = lanes[ j ];
+                }
+            }
+
+            // Check ( gate != at_zero ) == ( w >= hi ) on sample values.
+            auto ok = monotone;
+
+            for ( int round = 0; round < 2; ++round )
+            {
+                for ( int j = 0; j < 64; ++j )
+                    lanes[ j ] = rng() & max;
+
+                // Values around the thresholds of the first gates.
+                for ( std::size_t j = 0; j < count && round == 0; ++j )
+                    lanes[ j ] = hi[ j ] - ( j % 2 );
+
+                simulate( w, lanes );
+
+                for ( std::size_t g = 0; g < count; ++g )
+                {
+                    if ( !ok[ g ] )
+                        continue;
+
+                    const auto bits = values[ gates[ first + g ] ];
+
+                    for ( int j = 0; j < 64; ++j )
+                    {
+                        const auto v = ( ( bits >> j ) & 1 ) != 0;
+
+                        if ( ( v != at_zero[ g ] ) != ( lanes[ j ] >= hi[ g ] ) )
+                        {
+                            ok[ g ] = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for ( std::size_t j = 0; j < count; ++j )
+                if ( ok[ j ] && hi[ j ] > 0 && std::ranges::find( found, hi[ j ] ) == found.end() )
+                    found.push_back( hi[ j ] );
+        }
+
+        std::ranges::sort( found );
+
+        // Thresholds that are powers of two are bits of the word already.
+        std::erase_if( found, []( std::uint64_t k ){ return ( k & ( k - 1 ) ) == 0; } );
+
+        if ( found.size() > max_per_word )
+            found.resize( max_per_word );
+
+        words[ w ].thresholds = std::move( found );
+    }
+}
+
 std::vector< word > build_words( const context& ctx )
 {
     const auto& aig = *ctx.preprocessed_aiger.aig;
@@ -351,6 +587,8 @@ std::vector< word > build_words( const context& ctx )
 
         words.push_back( std::move( w ) );
     }
+
+    detect_thresholds( ctx, words );
 
     return words;
 }

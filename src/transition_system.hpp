@@ -5,6 +5,7 @@
 #include <utility>
 #include <string>
 #include <optional>
+#include <cstdint>
 
 // A group of state variables forming a machine word (e.g. the bits of an
 // integer counter), recovered from latch names such as "x[3]". Bits are
@@ -15,7 +16,11 @@
 struct word
 {
     std::string name;
-    std::vector< variable > bits;
+    std::vector< variable > bits; // From the most significant one
+
+    // Constants K such that the design compares the word against K, i.e.
+    // some gate computes ( w >= K ) or its negation (unsigned).
+    std::vector< std::uint64_t > thresholds = {};
 };
 
 enum class var_type

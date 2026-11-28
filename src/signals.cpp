@@ -14,22 +14,160 @@ std::optional< bool > value_in( std::span< const literal > cube, variable var )
     return it->positive();
 }
 
+// s <-> ( x <-> y )
+void define_equivalence( cnf_formula& f, literal s, literal x, literal y )
+{
+    f.add_clause( !s, !x, y );
+    f.add_clause( !s, x, !y );
+    f.add_clause( s, x, y );
+    f.add_clause( s, !x, !y );
 }
 
-relational_signals::relational_signals( std::vector< word > words ) : _words{ std::move( words ) }
+// s <-> ( prev /\ e ), or s <-> e if there is no prev
+void define_prefix( cnf_formula& f, literal s, std::optional< literal > prev, literal e )
 {
-    for ( int w = 0; w < static_cast< int >( _words.size() ); ++w )
+    if ( !prev.has_value() )
     {
-        const auto n = static_cast< int >( _words[ w ].bits.size() );
-
-        _first.push_back( static_cast< int >( _signals.size() ) );
-
-        for ( int i = 0; i < n; ++i )
-            _signals.push_back( { w, kind::equality, i } );
-
-        for ( int i = 0; i < n; ++i )
-            _signals.push_back( { w, kind::prefix, i } );
+        f.add_clause( !s, e );
+        f.add_clause( s, !e );
+        return;
     }
+
+    f.add_clause( !s, *prev );
+    f.add_clause( !s, e );
+    f.add_clause( s, !*prev, !e );
+}
+
+// s <-> ( x \/ y )
+void define_or( cnf_formula& f, literal s, literal x, literal y )
+{
+    f.add_clause( !s, x, y );
+    f.add_clause( s, !x );
+    f.add_clause( s, !y );
+}
+
+// s <-> majority( x, y, z )
+void define_majority( cnf_formula& f, literal s, literal x, literal y, literal z )
+{
+    f.add_clause( !s, x, y );
+    f.add_clause( !s, x, z );
+    f.add_clause( !s, y, z );
+    f.add_clause( s, !x, !y );
+    f.add_clause( s, !x, !z );
+    f.add_clause( s, !y, !z );
+}
+
+// s <-> x xor y xor z
+void define_xor3( cnf_formula& f, literal s, literal x, literal y, literal z )
+{
+    for ( int m = 0; m < 8; ++m )
+    {
+        const bool vx = ( m & 1 ) != 0;
+        const bool vy = ( m & 2 ) != 0;
+        const bool vz = ( m & 4 ) != 0;
+        const bool parity = vx ^ vy ^ vz;
+
+        // Forbid x = vx, y = vy, z = vz, s = !parity.
+        const auto clause = std::vector< literal >{ vx ? !x : x, vy ? !y : y, vz ? !z : z, parity ? s : !s };
+        f.add_clause( clause );
+    }
+}
+
+}
+
+relational_signals::relational_signals( std::vector< word > words, bool with_differences ) :
+    _words{ std::move( words ) }
+{
+    const auto n_words = static_cast< int >( _words.size() );
+
+    for ( int w = 0; w < n_words; ++w )
+    {
+        _first.push_back( size() );
+
+        for ( int i = 0; i < width( w ); ++i )
+            _signals.push_back( { w, -1, kind::equality, i } );
+
+        for ( int i = 0; i < width( w ); ++i )
+            _signals.push_back( { w, -1, kind::prefix, i } );
+    }
+
+    if ( !with_differences )
+        return;
+
+    for ( int w = 0; w < n_words; ++w )
+    {
+        _first_diff.push_back( size() );
+
+        for ( int i = width( w ) - 1; i >= 0; --i )
+            _signals.push_back( { w, -1, kind::borrow, i } );
+
+        for ( int i = 0; i < width( w ); ++i )
+            _signals.push_back( { w, -1, kind::difference, i } );
+    }
+
+    for ( int w = 0; w < n_words; ++w )
+    {
+        for ( int v = w + 1; v < n_words; ++v )
+        {
+            if ( width( w ) != width( v ) )
+                continue;
+
+            _pairs.push_back( { w, v, size() } );
+
+            for ( int i = 0; i < width( w ); ++i )
+                _signals.push_back( { w, v, kind::cross_equality, i } );
+
+            for ( int i = 0; i < width( w ); ++i )
+                _signals.push_back( { w, v, kind::cross_prefix, i } );
+        }
+    }
+
+    for ( int w = 0; w < n_words; ++w )
+    {
+        for ( const auto value : _words[ w ].thresholds )
+        {
+            const auto t = static_cast< int >( _thresholds.size() );
+            const auto n = width( w );
+
+            if ( n > 64 || value == 0 || ( n < 64 && value >= ( std::uint64_t{ 1 } << n ) ) )
+                continue;
+
+            _thresholds.push_back( { w, value, size(), {}, {} } );
+
+            for ( int i = n - 1; i >= 0; --i )
+                _signals.push_back( { w, -1, kind::borrow_a, i, t } );
+            _signals.push_back( { w, -1, kind::at_least_a, 0, t } );
+            for ( int i = n - 1; i >= 0; --i )
+                _signals.push_back( { w, -1, kind::borrow_b, i, t } );
+            _signals.push_back( { w, -1, kind::at_least_b, 0, t } );
+            for ( int i = 0; i < n; ++i )
+                _signals.push_back( { w, -1, kind::offset, i, t } );
+
+            for ( int v = 0; v < n_words; ++v )
+            {
+                if ( v == w || width( v ) != n )
+                    continue;
+
+                _thresholds[ t ].others.push_back( v );
+                _thresholds[ t ].others_first.push_back( size() );
+
+                for ( int i = 0; i < n; ++i )
+                    _signals.push_back( { w, v, kind::offset_equality, i, t } );
+                for ( int i = 0; i < n; ++i )
+                    _signals.push_back( { w, v, kind::offset_prefix, i, t } );
+            }
+        }
+    }
+}
+
+std::vector< std::pair< int, int > > relational_signals::pairs() const
+{
+    auto result = std::vector< std::pair< int, int > >{};
+
+    for ( const auto& p : _pairs )
+        result.emplace_back( p.first_word, p.second_word );
+
+    return result;
 }
 
 cnf_formula relational_signals::define( variable_range range, const std::function< variable( variable ) >& a,
@@ -38,47 +176,176 @@ cnf_formula relational_signals::define( variable_range range, const std::functio
     assert( range.size() == size() );
 
     auto f = cnf_formula{};
+    const auto sig = [ & ]( int k ){ return literal{ range.nth( k ) }; };
 
     for ( int k = 0; k < size(); ++k )
     {
-        const auto& sig = _signals[ k ];
-        const auto bit = _words[ sig.word ].bits[ sig.position ];
-        const auto s = literal{ range.nth( k ) };
+        const auto& s = _signals[ k ];
+        const auto n = width( s.word );
 
-        if ( sig.type == kind::equality )
+        switch ( s.type )
         {
-            // s <-> ( x <-> y )
-            const auto x = literal{ a( bit ) };
-            const auto y = literal{ b( bit ) };
-
-            f.add_clause( !s, !x, y );
-            f.add_clause( !s, x, !y );
-            f.add_clause( s, x, y );
-            f.add_clause( s, !x, !y );
-        }
-        else
-        {
-            const auto e = literal{ range.nth( equality_index( sig.word, sig.position ) ) };
-
-            if ( sig.position == 0 )
+            case kind::equality:
             {
-                // P_0 <-> e_0
-                f.add_clause( !s, e );
-                f.add_clause( s, !e );
+                const auto bit = _words[ s.word ].bits[ s.position ];
+                define_equivalence( f, sig( k ), literal{ a( bit ) }, literal{ b( bit ) } );
+                break;
             }
-            else
+            case kind::prefix:
             {
-                // P_i <-> P_{i-1} /\ e_i
-                const auto prev = literal{ range.nth( prefix_index( sig.word, sig.position - 1 ) ) };
-
-                f.add_clause( !s, prev );
-                f.add_clause( !s, e );
-                f.add_clause( s, !prev, !e );
+                const auto prev = s.position == 0 ? std::optional< literal >{}
+                                                  : std::optional{ sig( prefix_index( s.word, s.position - 1 ) ) };
+                define_prefix( f, sig( k ), prev, sig( equality_index( s.word, s.position ) ) );
+                break;
             }
+            case kind::borrow:
+            {
+                // The borrow into the bit at the position, of b - a.
+                if ( s.position == n - 1 )
+                {
+                    f.add_clause( !sig( k ) );
+                    break;
+                }
+
+                const auto lower = _words[ s.word ].bits[ s.position + 1 ];
+                define_majority( f, sig( k ), !literal{ b( lower ) }, literal{ a( lower ) },
+                                 sig( borrow_index( s.word, s.position + 1 ) ) );
+                break;
+            }
+            case kind::difference:
+            {
+                const auto bit = _words[ s.word ].bits[ s.position ];
+                define_xor3( f, sig( k ), literal{ a( bit ) }, literal{ b( bit ) },
+                             sig( borrow_index( s.word, s.position ) ) );
+                break;
+            }
+            case kind::cross_equality:
+                define_equivalence( f, sig( k ), sig( difference_index( s.word, s.position ) ),
+                                    sig( difference_index( s.other_word, s.position ) ) );
+                break;
+            case kind::cross_prefix:
+            case kind::offset_prefix:
+            {
+                // Prefixes directly follow the equalities they are made of.
+                const auto prev = s.position == 0 ? std::optional< literal >{} : std::optional{ sig( k - 1 ) };
+                define_prefix( f, sig( k ), prev, sig( k - n ) );
+                break;
+            }
+            case kind::borrow_a:
+            case kind::borrow_b:
+            {
+                // The borrow into the bit at the position, of x - K.
+                if ( s.position == n - 1 )
+                {
+                    f.add_clause( !sig( k ) );
+                    break;
+                }
+
+                const auto& map = s.type == kind::borrow_a ? a : b;
+                const auto x = literal{ map( _words[ s.word ].bits[ s.position + 1 ] ) };
+                const auto bit = threshold_bit( s.threshold, s.position + 1 );
+
+                // Borrows are stored from the least significant position, so
+                // the borrow into the next lower bit directly precedes.
+                if ( bit )
+                    define_or( f, sig( k ), !x, sig( k - 1 ) );
+                else
+                    define_prefix( f, sig( k ), !x, sig( k - 1 ) );
+                break;
+            }
+            case kind::at_least_a:
+            case kind::at_least_b:
+            {
+                // No borrow out of the most significant bit; the borrow into
+                // it directly precedes this signal.
+                const auto& map = s.type == kind::at_least_a ? a : b;
+                const auto x = literal{ map( _words[ s.word ].bits[ 0 ] ) };
+                if ( threshold_bit( s.threshold, 0 ) )
+                    define_prefix( f, sig( k ), x, !sig( k - 1 ) );
+                else
+                    define_or( f, sig( k ), x, !sig( k - 1 ) );
+                break;
+            }
+            case kind::offset:
+            {
+                const auto bit = _words[ s.word ].bits[ s.position ];
+                const auto borrow = sig( borrow_b_index( s.threshold, s.position ) );
+                const auto k_bit = threshold_bit( s.threshold, s.position );
+                // offset = x xor k xor borrow
+                define_equivalence( f, k_bit ? sig( k ) : !sig( k ), literal{ b( bit ) }, borrow );
+                break;
+            }
+            case kind::offset_equality:
+                define_equivalence( f, sig( k ), sig( difference_index( s.other_word, s.position ) ),
+                                    sig( offset_index( s.threshold, s.position ) ) );
+                break;
         }
     }
 
     return f;
+}
+
+std::vector< std::optional< bool > > relational_signals::differences( int word, std::span< const literal > a,
+                                                                      std::span< const literal > b ) const
+{
+    const auto n = width( word );
+    auto result = std::vector< std::optional< bool > >( static_cast< std::size_t >( n ) );
+    auto borrow = false;
+
+    for ( int i = n - 1; i >= 0; --i )
+    {
+        const auto x = value_in( a, _words[ word ].bits[ i ] );
+        const auto y = value_in( b, _words[ word ].bits[ i ] );
+
+        if ( !x.has_value() || !y.has_value() )
+            break;
+
+        result[ i ] = *x ^ *y ^ borrow;
+        borrow = ( !*y && *x ) || ( !*y && borrow ) || ( *x && borrow );
+    }
+
+    return result;
+}
+
+std::vector< std::optional< bool > > relational_signals::offsets( int t, std::span< const literal > b ) const
+{
+    const auto w = _thresholds[ t ].word;
+    const auto n = width( w );
+    auto result = std::vector< std::optional< bool > >( static_cast< std::size_t >( n ) );
+    auto borrow = false;
+
+    for ( int i = n - 1; i >= 0; --i )
+    {
+        const auto x = value_in( b, _words[ w ].bits[ i ] );
+
+        if ( !x.has_value() )
+            break;
+
+        const auto k = threshold_bit( t, i );
+        result[ i ] = *x ^ k ^ borrow;
+        borrow = k ? ( !*x || borrow ) : ( !*x && borrow );
+    }
+
+    return result;
+}
+
+std::optional< bool > relational_signals::at_least( int t, std::span< const literal > cube ) const
+{
+    const auto w = _thresholds[ t ].word;
+    auto borrow = false;
+
+    for ( int i = width( w ) - 1; i >= 0; --i )
+    {
+        const auto x = value_in( cube, _words[ w ].bits[ i ] );
+
+        if ( !x.has_value() )
+            return {};
+
+        const auto k = threshold_bit( t, i );
+        borrow = k ? ( !*x || borrow ) : ( !*x && borrow );
+    }
+
+    return !borrow;
 }
 
 std::optional< bool > relational_signals::evaluate( int k, std::span< const literal > a,
@@ -98,27 +365,88 @@ std::optional< bool > relational_signals::evaluate( int k, std::span< const lite
         return *x == *y;
     };
 
-    if ( sig.type == kind::equality )
-        return equal( sig.position );
-
     // A prefix is false as soon as some of its bits is known to differ, and
     // true only if all of them are known to be equal.
-    auto known = true;
-
-    for ( int i = 0; i <= sig.position; ++i )
+    const auto prefix = [ & ]( const auto& eq ) -> std::optional< bool >
     {
-        const auto e = equal( i );
+        auto known = true;
 
-        if ( e.has_value() && !*e )
-            return false;
+        for ( int i = 0; i <= sig.position; ++i )
+        {
+            const auto e = eq( i );
 
-        known = known && e.has_value();
+            if ( e.has_value() && !*e )
+                return false;
+
+            known = known && e.has_value();
+        }
+
+        if ( !known )
+            return {};
+
+        return true;
+    };
+
+    switch ( sig.type )
+    {
+        case kind::equality:
+            return equal( sig.position );
+        case kind::prefix:
+            return prefix( equal );
+        case kind::borrow:
+            return {};
+        case kind::difference:
+            return differences( sig.word, a, b )[ sig.position ];
+        case kind::cross_equality:
+        case kind::cross_prefix:
+        {
+            const auto d1 = differences( sig.word, a, b );
+            const auto d2 = differences( sig.other_word, a, b );
+
+            const auto cross_equal = [ & ]( int position ) -> std::optional< bool >
+            {
+                if ( !d1[ position ].has_value() || !d2[ position ].has_value() )
+                    return {};
+
+                return *d1[ position ] == *d2[ position ];
+            };
+
+            if ( sig.type == kind::cross_equality )
+                return cross_equal( sig.position );
+
+            return prefix( cross_equal );
+        }
+        case kind::borrow_a:
+        case kind::borrow_b:
+            return {};
+        case kind::at_least_a:
+            return at_least( sig.threshold, a );
+        case kind::at_least_b:
+            return at_least( sig.threshold, b );
+        case kind::offset:
+            return offsets( sig.threshold, b )[ sig.position ];
+        case kind::offset_equality:
+        case kind::offset_prefix:
+        {
+            const auto d = differences( sig.other_word, a, b );
+            const auto o = offsets( sig.threshold, b );
+
+            const auto offset_equal = [ & ]( int position ) -> std::optional< bool >
+            {
+                if ( !d[ position ].has_value() || !o[ position ].has_value() )
+                    return {};
+
+                return *d[ position ] == *o[ position ];
+            };
+
+            if ( sig.type == kind::offset_equality )
+                return offset_equal( sig.position );
+
+            return prefix( offset_equal );
+        }
     }
 
-    if ( !known )
-        return {};
-
-    return true;
+    return {};
 }
 
 std::string relational_signals::name( int k ) const
@@ -126,10 +454,38 @@ std::string relational_signals::name( int k ) const
     const auto& sig = _signals[ k ];
     const auto& w = _words[ sig.word ].name;
 
-    if ( sig.type == kind::equality )
-        return std::format( "e({}:{})", w, sig.position );
+    switch ( sig.type )
+    {
+        case kind::equality:
+            return std::format( "e({}:{})", w, sig.position );
+        case kind::prefix:
+            return std::format( "P({}:0..{})", w, sig.position );
+        case kind::borrow:
+            return std::format( "borrow({}:{})", w, sig.position );
+        case kind::difference:
+            return std::format( "D({}:{})", w, sig.position );
+        case kind::cross_equality:
+            return std::format( "E({},{}:{})", w, _words[ sig.other_word ].name, sig.position );
+        case kind::cross_prefix:
+            return std::format( "Q({},{}:0..{})", w, _words[ sig.other_word ].name, sig.position );
+        case kind::borrow_a:
+        case kind::borrow_b:
+            return std::format( "borrow({}-{}:{})", w, _thresholds[ sig.threshold ].value, sig.position );
+        case kind::at_least_a:
+            return std::format( "({}>={})", w, _thresholds[ sig.threshold ].value );
+        case kind::at_least_b:
+            return std::format( "({}'>={})", w, _thresholds[ sig.threshold ].value );
+        case kind::offset:
+            return std::format( "O({}'-{}:{})", w, _thresholds[ sig.threshold ].value, sig.position );
+        case kind::offset_equality:
+            return std::format( "F({},{}'-{}:{})", _words[ sig.other_word ].name, w, _thresholds[ sig.threshold ].value,
+                                sig.position );
+        case kind::offset_prefix:
+            return std::format( "G({},{}'-{}:0..{})", _words[ sig.other_word ].name, w,
+                                _thresholds[ sig.threshold ].value, sig.position );
+    }
 
-    return std::format( "P({}:0..{})", w, sig.position );
+    return "?";
 }
 
 std::vector< literal > relational_signals::evaluate_all( variable_range range, std::span< const literal > a,

@@ -17,7 +17,7 @@ namespace
 {
 
 constexpr const char* help_content =
-    "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] [--no-slice] [--slice-min=<clauses>] [--signals] <input.aig>";
+    "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] [--no-slice] [--slice-min=<clauses>] [--signals] [--diff-signals] [--families] [--bmc=<levels>] <input.aig>";
 
 std::string format_witness( const transition_system& sys, const verifier::result_t& counterexample,
                             const std::vector< literal >& initial_state )
@@ -135,9 +135,32 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             {
                 options.signals = true;
             }
+            else if ( arg == "--diff-signals" )
+            {
+                options.signals = true;
+                options.difference_signals = true;
+            }
+            else if ( arg == "--families" )
+            {
+                options.signals = true;
+                options.difference_signals = true;
+                options.families = true;
+            }
             else if ( arg == "--no-slice" )
             {
                 options.slice = false;
+            }
+            else if ( arg == "--debug-families" )
+            {
+                options.debug_families = true;
+            }
+            else if ( arg.starts_with( "--init-steps=" ) )
+            {
+                options.init_steps = std::stoi( arg.substr( 13 ) );
+            }
+            else if ( arg.starts_with( "--bmc=" ) )
+            {
+                options.bmc_levels = std::stoi( arg.substr( 6 ) );
             }
             else if ( arg.starts_with( "--slice-min=" ) )
             {

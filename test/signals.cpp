@@ -73,3 +73,165 @@ TEST_CASE( "Relational signals on partial cubes" )
     for ( int i = 0; i < 3; ++i )
         REQUIRE( sigs.evaluate( sigs.prefix_index( 0, i ), ca, cb ) == false );
 }
+
+TEST_CASE( "Difference signals agree with subtraction" )
+{
+    auto store = variable_store{};
+    const auto a = store.make_range( 6 ); // Two words x (0..2) and y (3..5)
+    const auto b = store.make_range( 6 );
+
+    const auto x = word{ "x", { a.nth( 2 ), a.nth( 1 ), a.nth( 0 ) } };
+    const auto y = word{ "y", { a.nth( 5 ), a.nth( 4 ), a.nth( 3 ) } };
+    const auto sigs = relational_signals{ { x, y }, true };
+
+    REQUIRE( sigs.has_differences() );
+    REQUIRE( sigs.pairs().size() == 1 );
+
+    const auto range = store.make_range( sigs.size() );
+    const auto defs = sigs.define( range, []( variable v ){ return v; },
+                                   [ & ]( variable v ){ return b.nth( a.offset( v ) ); } );
+
+    // Random-ish but exhaustive over x and y separately: all 64 pairs for x,
+    // with y fixed by a simple function of them.
+    for ( int m = 0; m < 64; ++m )
+    {
+        const int ax = m & 7, bx = m >> 3;
+        const int ay = ( m * 5 ) & 7, by = ( m * 3 + 1 ) & 7;
+
+        auto slv = solver{};
+        slv.assert_formula( defs );
+
+        auto ca = std::vector< literal >{};
+        auto cb = std::vector< literal >{};
+
+        for ( int i = 0; i < 3; ++i )
+        {
+            ca.emplace_back( a.nth( i ), ( ax >> i ) & 1 );
+            cb.emplace_back( a.nth( i ), ( bx >> i ) & 1 );
+        }
+
+        for ( int i = 0; i < 3; ++i )
+        {
+            ca.emplace_back( a.nth( 3 + i ), ( ay >> i ) & 1 );
+            cb.emplace_back( a.nth( 3 + i ), ( by >> i ) & 1 );
+        }
+
+        auto query = slv.query();
+
+        for ( int i = 0; i < 6; ++i )
+        {
+            query.assume( ca[ i ] );
+            query.assume( literal{ b.nth( i ), cb[ i ].positive() } );
+        }
+
+        REQUIRE( query.is_sat() );
+
+        const int dx = ( bx - ax ) & 7;
+        const int dy = ( by - ay ) & 7;
+
+        for ( int k = 0; k < sigs.size(); ++k )
+        {
+            const auto& sig = sigs.get( k );
+            const auto value = sigs.evaluate( k, ca, cb );
+
+            if ( sig.type == relational_signals::kind::borrow )
+            {
+                REQUIRE( !value.has_value() );
+                continue;
+            }
+
+            REQUIRE( value.has_value() );
+            REQUIRE( *value == slv.is_true_in_model( range.nth( k ) ) );
+        }
+
+        // Position 0 is the most significant bit.
+        for ( int i = 0; i < 3; ++i )
+        {
+            REQUIRE( *sigs.evaluate( sigs.difference_index( 0, i ), ca, cb ) == ( ( ( dx >> ( 2 - i ) ) & 1 ) == 1 ) );
+            REQUIRE( *sigs.evaluate( sigs.difference_index( 1, i ), ca, cb ) == ( ( ( dy >> ( 2 - i ) ) & 1 ) == 1 ) );
+        }
+    }
+}
+
+TEST_CASE( "Threshold signals agree with comparison and subtraction" )
+{
+    auto store = variable_store{};
+    const auto a = store.make_range( 6 ); // Two words x (0..2) and y (3..5)
+    const auto b = store.make_range( 6 );
+
+    for ( const std::uint64_t k_value : { 1u, 3u, 5u, 6u, 7u } )
+    {
+        auto x = word{ "x", { a.nth( 2 ), a.nth( 1 ), a.nth( 0 ) } };
+        x.thresholds = { k_value };
+        const auto y = word{ "y", { a.nth( 5 ), a.nth( 4 ), a.nth( 3 ) } };
+        const auto sigs = relational_signals{ { x, y }, true };
+
+        REQUIRE( sigs.thresholds().size() == 1 );
+
+        const auto range = store.make_range( sigs.size() );
+        const auto defs = sigs.define( range, []( variable v ){ return v; },
+                                       [ & ]( variable v ){ return b.nth( a.offset( v ) ); } );
+        const int K = static_cast< int >( k_value );
+
+        for ( int m = 0; m < 512; m += 3 )
+        {
+            const int ax = m & 7, bx = ( m >> 3 ) & 7, ay = ( m >> 6 ) & 7, by = ( m * 7 + 2 ) & 7;
+
+            auto slv = solver{};
+            slv.assert_formula( defs );
+
+            auto ca = std::vector< literal >{};
+            auto cb = std::vector< literal >{};
+
+            for ( int i = 0; i < 3; ++i )
+            {
+                ca.emplace_back( a.nth( i ), ( ax >> i ) & 1 );
+                cb.emplace_back( a.nth( i ), ( bx >> i ) & 1 );
+            }
+
+            for ( int i = 0; i < 3; ++i )
+            {
+                ca.emplace_back( a.nth( 3 + i ), ( ay >> i ) & 1 );
+                cb.emplace_back( a.nth( 3 + i ), ( by >> i ) & 1 );
+            }
+
+            auto query = slv.query();
+
+            for ( int i = 0; i < 6; ++i )
+            {
+                query.assume( ca[ i ] );
+                query.assume( literal{ b.nth( i ), cb[ i ].positive() } );
+            }
+
+            REQUIRE( query.is_sat() );
+
+            for ( int k = 0; k < sigs.size(); ++k )
+            {
+                const auto& sig = sigs.get( k );
+                const auto value = sigs.evaluate( k, ca, cb );
+
+                using kind = relational_signals::kind;
+
+                if ( sig.type == kind::borrow || sig.type == kind::borrow_a || sig.type == kind::borrow_b )
+                {
+                    REQUIRE( !value.has_value() );
+                    continue;
+                }
+
+                REQUIRE( value.has_value() );
+                REQUIRE( *value == slv.is_true_in_model( range.nth( k ) ) );
+            }
+
+            REQUIRE( *sigs.evaluate( sigs.at_least_a_index( 0 ), ca, cb ) == ( ax >= K ) );
+            REQUIRE( *sigs.evaluate( sigs.at_least_b_index( 0 ), ca, cb ) == ( bx >= K ) );
+
+            const int offset = ( bx - K ) & 7;
+
+            for ( int i = 0; i < 3; ++i )
+                REQUIRE( *sigs.evaluate( sigs.offset_index( 0, i ), ca, cb ) == ( ( ( offset >> ( 2 - i ) ) & 1 ) == 1 ) );
+
+            // Offset prefix over all bits: y' - y == x' - K.
+            REQUIRE( *sigs.evaluate( sigs.offset_prefix_index( 0, 0, 2 ), ca, cb ) == ( ( ( by - ay ) & 7 ) == offset ) );
+        }
+    }
+}

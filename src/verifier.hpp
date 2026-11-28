@@ -111,6 +111,29 @@ struct verifier_options
     // prefixes of two copies of a word, see docs/relational-signals.md).
     // Has no effect on systems without words.
     bool signals = false;
+
+    // With signals, also use the bits of the difference x' - x of every word
+    // and equalities of the differences of words of the same width.
+    bool difference_signals = false;
+
+    // With difference signals, seed every new level k with the lemma
+    // families that hold there: distance bounds ( x' - x < 2^( k + 1 ) ) and
+    // dominance between words ( y' - y <= x' - x ).
+    bool families = false;
+
+    // Obligations at levels 1, ..., bmc_levels are solved directly on an
+    // unrolling of 2^level steps (each of them a step of T or a stutter)
+    // instead of by splitting. Refutations block the arrow given by the
+    // cores over s and t; paths are recorded in one go. Levels whose
+    // unrolling would exceed bmc_max_literals are split as usual.
+    int bmc_levels = 0;
+
+    // Start the search after this many steps: the error query asks for a
+    // path of init_steps steps from I followed by TF[ k ], and shorter
+    // counterexamples are found by bounded model checking up front.
+    int init_steps = 0;
+    bool debug_families = false; // Log every family candidate
+    std::size_t bmc_max_literals = 4'000'000;
 };
 
 // A blocked arrow: no state in c reaches a state in d (in the number of
@@ -179,6 +202,32 @@ private:
     variable_range _right_aux_vars;    // Needed to separate the two instances of T
 
     cnf_formula _left_trans; // T(X, Y1, X°)
+
+    // Unrollings X_0, ..., X_N with N = 2^level for the obligations solved by
+    // bounded model checking, built on demand.
+    struct unrolling
+    {
+        solver slv;
+        std::vector< variable_range > states; // N + 1 copies of the state variables
+        std::vector< variable_range > inputs; // N copies of the input variables
+        std::vector< variable > steps;        // Step i is a step of T (rather than a stutter)
+    };
+
+    std::map< int, std::unique_ptr< unrolling > > _unrollings;
+
+    // Outcomes of family candidates (keyed by c, d and p of the unguarded
+    // candidate) at the previous level: the index of the guard that made
+    // it hold (-1 for none), or nothing if it failed.
+    std::map< std::vector< literal >, std::optional< int > > _family_outcomes;
+    std::vector< int > _guard_successes;
+
+    // The prefix of init_steps steps in the error solver: copies of the
+    // state variables (the last one being X) and of the inputs, and the
+    // values of the last model found.
+    std::vector< variable_range > _prefix_states;
+    std::vector< variable_range > _prefix_inputs;
+    std::vector< literal > _prefix_initial;
+    std::vector< std::vector< literal > > _prefix_rows;
     cnf_formula _right_trans; // T(X°, Y2, X')
 
     std::vector< std::vector< arrow > > _trace_blocked_arrows;
@@ -220,6 +269,12 @@ private:
         long adjacent_abstractions = 0;
         long templates_tried = 0;
         long templates_blocked = 0;
+        long families_tried = 0;
+        long families_blocked = 0;
+        long bmc_queries = 0;
+        long bmc_paths = 0;
+        long difference_abstractions = 0;
+        long cross_abstractions = 0;
     } _stats;
 
     std::unique_ptr< cone_slicer > _edge_slicer;     // T( X, Y, X' ), free: X, Y
@@ -388,8 +443,9 @@ private:
 
     [[nodiscard]] std::vector< literal > signal_values( std::span< const literal > s,
                                                         std::span< const literal > t ) const;
-    [[nodiscard]] static bool excludes_identity( std::span< const literal > c, std::span< const literal > d,
-                                                 std::span< const literal > p );
+    [[nodiscard]] bool excludes_identity( std::span< const literal > c, std::span< const literal > d,
+                                          std::span< const literal > p ) const;
+    [[nodiscard]] bool false_under_identity( literal lit ) const;
     [[nodiscard]] std::optional< literal > signal_conflict( std::span< const literal > p_full,
                                                             std::span< const literal > p,
                                                             const struct witness& w ) const;
@@ -403,7 +459,8 @@ private:
     bool has_path_of_length_two( const proof_obligation& po );
     bool has_split_path( const proof_obligation& po );
 
-    std::vector< literal > lift_middle_point( std::span< const literal > u, const cube& s, const cube& t, int level ) const;
+    std::vector< literal > lift_middle_point( std::span< const literal > u, const cube& s, const cube& t, int level,
+                                              std::span< const cube > dead_ends = {} ) const;
 
     auto generalize_blocked_arrow( std::span< const literal > s, std::span< const literal > t,
                                    std::span< const literal > p_full, int level )
@@ -414,6 +471,9 @@ private:
 
     void block_arrow_at( cube c, cube d, cube p, int level, int start_from = 1 );
     void instantiate_templates( const cube& c, const cube& d, const cube& p, int level );
+    void seed_families( int level );
+    [[nodiscard]] unrolling* get_unrolling( int level );
+    [[nodiscard]] std::optional< bool > solve_by_unrolling( const proof_obligation& po );
     [[nodiscard]] std::optional< std::vector< literal > > shift_bits( std::span< const literal > lits, int word,
                                                                       int delta ) const;
     [[nodiscard]] std::optional< std::vector< literal > > shift_signals( std::span< const literal > lits, int word,

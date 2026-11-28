@@ -123,3 +123,45 @@ express.
    benchmarks): internal signals of a subtractor, D = (x' − x) mod 2^n, with
    equalities across difference words. Pairwise bit equalities within one
    word cannot express such relations.
+
+## Deep counterexamples (experimental: `--diff-signals`, `--families`, `--bmc=L`, `--init-steps=r`)
+
+On synthetic 32-bit counters (bad state x = C), the default configuration
+is linear in C (C = 10^5 in 11 s, 10^6 times out), as are IC3 and BMC of
+rIC3. Two costs were separated: building the frames and constructing the
+counterexample (one SAT round per step of the path).
+
+* **Difference signals** (`--diff-signals`): bits of x' - x per word and
+  equalities of the differences of words of the same width.
+* **Lemma families** (`--families`, implies difference signals): every new
+  level k is seeded with candidates checked against level k - 1:
+  exact distance x' - x <= 2^k, dominance y' - y <= x' - x, the monitor
+  automaton (full assignments of at most four non-word latches) and guarded
+  versions of the families (guards: monitor literals or assignments).
+  Outcomes are cached across levels. On counters, frames become exact and
+  logarithmic (k + 1 arrows at level k).
+* **Thresholds of the design**: gates depending on one word only that
+  compute w >= K (unsigned) are detected by bit-parallel simulation. Their
+  signals (w >= K in both states, w' - K, and D(v) = w' - K) give families
+  for phases: below K, v is unchanged; K stays reached; above K, v changes
+  as w; crossing K, v changes by w' - K.
+* **BMC leaves** (`--bmc=L`): obligations up to level L are solved on an
+  unrolling of 2^L steps with stutter steps. Refutations block the cube arrow
+  of the cores; these arrows are exact but not relative, so convergence is
+  only concluded above level L.
+* **Shifted initial states** (`--init-steps=r`): the error query asks for an
+  r-step path from I followed by TF[k]; counterexamples of at most r + 1
+  steps are found by BMC up front.
+* Middle-point lifting keeps all bits of words whose difference or
+  threshold signals occur in an applicable arrow.
+
+Results (60 s, all witnesses validated by aigsim), `--families --bmc=5`:
+counter C = 10^6 in 18 s (10^5 in 3.2 s); two-phase models with
+counterexamples of 200, 2000 and 20000 steps in 0.6, 2.0 and 5.5 s (all
+time out otherwise). Multiphase: 16 of 52 (`--signals`: 21, rIC3 IC3: 25);
+newly solved are unsafe s_split_06 and s_split_07. The remaining obstacle
+is that frames over-approximate T^{<= 2^k} from all states: the families
+need guards against wrap-around, invalid states and the reset sequence of
+the benchmark encoding, and facts that hold only on reachable states are
+not expressible. Next: TPA on T restricted to a relatively inductive
+state invariant.
