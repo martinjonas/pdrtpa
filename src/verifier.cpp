@@ -190,7 +190,11 @@ void verifier::initialize()
         const auto next = [ this ]( variable v ){ return _system->next_state_vars().nth( _system->state_vars().offset( v ) ); };
         const auto middle = [ this ]( variable v ){ return _middle_state_vars.nth( _system->state_vars().offset( v ) ); };
 
-        signal_defs = _signals.define( _sig_xx, same, next );
+        if ( _options.lazy_pairs )
+            setup_pair_groups();
+
+        const auto active = [ this ]( int k ){ return signal_active( k ); };
+        signal_defs = _signals.define( _sig_xx, same, next, active );
 
         auto word_bits = std::unordered_set< int >{};
 
@@ -223,8 +227,8 @@ void verifier::initialize()
         _one_step_solver.assert_formula( signal_defs );
         _two_steps_solver.assert_formula( signal_defs );
         _consecution_solver.assert_formula( signal_defs );
-        _consecution_solver.assert_formula( _signals.define( _sig_xm, same, middle ) );
-        _consecution_solver.assert_formula( _signals.define( _sig_mx, middle, next ) );
+        _consecution_solver.assert_formula( _signals.define( _sig_xm, same, middle, active ) );
+        _consecution_solver.assert_formula( _signals.define( _sig_mx, middle, next, active ) );
     }
 
     const auto trans_clauses = static_cast< std::size_t >(
@@ -734,6 +738,147 @@ std::optional< std::vector< literal > > verifier::shift_signals( std::span< cons
 
     std::ranges::sort( result, cube_literal_lt );
     return result;
+}
+
+// Groups of the signals of pairs (see verifier_options::lazy_pairs): cross
+// signals of a pair of words, offset signals of a threshold with another
+// word, and the signals of a pair of bits form a group each.
+void verifier::setup_pair_groups()
+{
+    using kind = relational_signals::kind;
+    auto index = std::map< std::tuple< int, int, int >, int >{};
+
+    _signal_group.assign( _signals.size(), -1 );
+
+    for ( int k = 0; k < _signals.size(); ++k )
+    {
+        const auto& sig = _signals.get( k );
+        auto key = std::optional< std::tuple< int, int, int > >{};
+        auto group = pair_group{};
+
+        if ( sig.pair >= 0 )
+        {
+            const auto& bp = _signals.bit_pairs()[ sig.pair ];
+            key = std::tuple{ 2, sig.pair, 0 };
+            group = { true, bp.x.id(), bp.y.id() };
+        }
+        else if ( sig.type == kind::cross_equality || sig.type == kind::cross_prefix )
+        {
+            key = std::tuple{ 0, sig.word, sig.other_word };
+            group = { false, sig.word, sig.other_word };
+        }
+        else if ( sig.type == kind::offset_equality || sig.type == kind::offset_prefix )
+        {
+            key = std::tuple{ 1, sig.threshold, sig.other_word };
+            group = { false, sig.word, sig.other_word };
+        }
+
+        if ( !key )
+            continue;
+
+        auto [ it, inserted ] = index.try_emplace( *key, static_cast< int >( _pair_groups.size() ) );
+
+        if ( inserted )
+        {
+            _pair_groups.push_back( group );
+            auto& of = group.bits ? _groups_of_bit : _groups_of_word;
+            of[ group.first ].push_back( it->second );
+            of[ group.second ].push_back( it->second );
+        }
+
+        _signal_group[ k ] = it->second;
+    }
+
+    logger::log_line_loud( "Lazy pairs: {} groups of signals of pairs", _pair_groups.size() );
+}
+
+// Count the groups of pairs whose two words (resp. bits) both occur in the
+// arrow (by bits in c or d, or by signals in p), and learn (define) those
+// that reached the threshold.
+void verifier::note_arrow( std::span< const literal > c, std::span< const literal > d, std::span< const literal > p )
+{
+    auto touched_words = std::unordered_set< int >{};
+    auto touched_bits = std::unordered_set< int >{};
+
+    for ( const auto* part : { &c, &d } )
+    {
+        for ( const auto lit : *part )
+        {
+            touched_bits.insert( lit.var().id() );
+
+            if ( const auto it = _bit_position.find( lit.var().id() ); it != _bit_position.end() )
+                touched_words.insert( it->second.first );
+        }
+    }
+
+    // Words also occur through their signals (e.g. differences) in p.
+    for ( const auto lit : p )
+    {
+        const auto& sig = _signals.get( _sig_xx.offset( lit.var() ) );
+
+        for ( const auto w : { sig.word, sig.other_word } )
+            if ( w >= 0 )
+                touched_words.insert( w );
+
+        if ( sig.pair >= 0 )
+        {
+            touched_bits.insert( _signals.bit_pairs()[ sig.pair ].x.id() );
+            touched_bits.insert( _signals.bit_pairs()[ sig.pair ].y.id() );
+        }
+    }
+
+    auto counted = std::unordered_set< int >{};
+
+    const auto count = [ & ]( const std::unordered_map< int, std::vector< int > >& of,
+                              const std::unordered_set< int >& touched )
+    {
+        for ( const auto x : touched )
+        {
+            const auto it = of.find( x );
+
+            if ( it == of.end() )
+                continue;
+
+            for ( const auto g : it->second )
+            {
+                auto& group = _pair_groups[ g ];
+
+                if ( group.active || !touched.contains( group.first == x ? group.second : group.first ) ||
+                     !counted.insert( g ).second )
+                    continue;
+
+                if ( ++group.count >= _options.lazy_pairs_threshold )
+                    activate_pair_group( g );
+            }
+        }
+    };
+
+    count( _groups_of_word, touched_words );
+    count( _groups_of_bit, touched_bits );
+}
+
+// Define the signals of the group in every solver and copy of the state.
+void verifier::activate_pair_group( int g )
+{
+    _pair_groups[ g ].active = true;
+    ++_stats.pairs_activated;
+
+    const auto in_group = [ & ]( int k ){ return _signal_group[ k ] == g; };
+    const auto same = []( variable v ){ return v; };
+    const auto next = [ this ]( variable v ){ return _system->next_state_vars().nth( _system->state_vars().offset( v ) ); };
+    const auto middle = [ this ]( variable v ){ return _middle_state_vars.nth( _system->state_vars().offset( v ) ); };
+
+    const auto defs = _signals.define( _sig_xx, same, next, in_group );
+
+    _error_solver.assert_formula( defs );
+    _one_step_solver.assert_formula( defs );
+    _two_steps_solver.assert_formula( defs );
+    _consecution_solver.assert_formula( defs );
+    _consecution_solver.assert_formula( _signals.define( _sig_xm, same, middle, in_group ) );
+    _consecution_solver.assert_formula( _signals.define( _sig_mx, middle, next, in_group ) );
+
+    const auto& group = _pair_groups[ g ];
+    logger::log_line_debug( "Learned pair {} of {} ({} and {})", g, group.bits ? "bits" : "words", group.first, group.second );
 }
 
 // The signals with the pairs filtered (see verifier_options::filter_pairs):
@@ -1472,6 +1617,10 @@ void verifier::seed_families( int level )
 
     const auto attempt_arrow = [ & ]( std::vector< literal > c, std::vector< literal > d, std::vector< literal > p )
     {
+        // Signals of pairs not yet learned are undefined.
+        if ( std::ranges::any_of( p, [ & ]( literal lit ){ return !signal_active( _sig_xx.offset( lit.var() ) ); } ) )
+            return false;
+
         std::ranges::sort( c, cube_literal_lt );
         std::ranges::sort( d, cube_literal_lt );
         std::ranges::sort( p, cube_literal_lt );
@@ -2626,6 +2775,9 @@ std::vector< literal > verifier::signal_values( std::span< const literal > s, st
     // them (evaluating them itself).
     auto values = _signals.evaluate_all( _sig_xx, s, t );
 
+    // Signals of pairs not yet learned are undefined.
+    std::erase_if( values, [ & ]( literal lit ){ return !signal_active( _sig_xx.offset( lit.var() ) ); } );
+
     std::erase_if( values, [ & ]( literal lit )
     {
         const auto& sig = _signals.get( _sig_xx.offset( lit.var() ) );
@@ -2733,6 +2885,9 @@ std::optional< literal > verifier::identity_breaker( std::span< const literal > 
 
 void verifier::block_arrow_at( cube c, cube d, cube p, int level, int start_from /* = 1 */ )
 {
+    if ( !_pair_groups.empty() )
+        note_arrow( c.literals(), d.literals(), p.literals() );
+
     // A literal of variable 0 would end the blocking clause early in the
     // solver (and block too much), so refuse it in all builds.
     for ( const auto* part : { &c, &d, &p } )
@@ -2910,6 +3065,8 @@ void verifier::log_stats() const
     logger::log_line_loud( "BMC: {} queries, {} paths, {:.2f} s ({:.2f} s first queries, {} generalization queries); "
                            "seeding {:.2f} s, propagation {:.2f} s", _stats.bmc_queries, _stats.bmc_paths, _stats.bmc_time,
                            _stats.bmc_first_time, _stats.bmc_generalization_queries, _stats.seed_time, _stats.propagate_time );
+    if ( !_pair_groups.empty() )
+        logger::log_line_loud( "Lazy pairs: {} of {} learned", _stats.pairs_activated, _pair_groups.size() );
     logger::log_line_loud( "Family arrows: {} ({} transferred), invariant: {} lemmas of {} tries", _stats.family_arrows,
                            _stats.family_transfers, _stats.invariant_lemmas, _stats.invariant_tries );
 }

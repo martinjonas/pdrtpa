@@ -183,8 +183,11 @@ public:
 
     // Clauses defining the signals of the pair ( a( x ), b( x ) ) in the
     // given range, where a and b map a state variable x to its copies.
+    // Only the signals k with include( k ), if given (their definitions
+    // only refer to signals of the same pair or of single words).
     [[nodiscard]] cnf_formula define( variable_range range, const std::function< variable( variable ) >& a,
-                                      const std::function< variable( variable ) >& b ) const;
+                                      const std::function< variable( variable ) >& b,
+                                      const std::function< bool( int ) >& include = {} ) const;
 
     // The value of signal k on the pair of (partial, sorted) cubes over state
     // variables, if the cubes determine it. Borrows are never evaluated.

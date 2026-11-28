@@ -185,7 +185,8 @@ std::vector< std::pair< int, int > > relational_signals::pairs() const
 }
 
 cnf_formula relational_signals::define( variable_range range, const std::function< variable( variable ) >& a,
-                                        const std::function< variable( variable ) >& b ) const
+                                        const std::function< variable( variable ) >& b,
+                                        const std::function< bool( int ) >& include ) const
 {
     assert( range.size() == size() );
 
@@ -194,6 +195,9 @@ cnf_formula relational_signals::define( variable_range range, const std::functio
 
     for ( int k = 0; k < size(); ++k )
     {
+        if ( include && !include( k ) )
+            continue;
+
         const auto& s = _signals[ k ];
 
         if ( s.pair >= 0 )

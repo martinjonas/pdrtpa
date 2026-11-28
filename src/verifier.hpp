@@ -129,6 +129,12 @@ struct verifier_options
     // one and two steps from any state.
     bool filter_pairs = false;
 
+    // Define signals of pairs (cross and offset signals of words, pairs of
+    // bits) only once the pair is learned: when its two words (resp. bits)
+    // occur together in lazy_pairs_threshold blocked arrows.
+    bool lazy_pairs = false;
+    int lazy_pairs_threshold = 3;
+
     // With signals, also use the bits of the difference x' - x of every word
     // and equalities of the differences of words of the same width.
     bool difference_signals = false;
@@ -330,6 +336,7 @@ private:
         long families_blocked = 0;
         long bmc_queries = 0;
         long family_arrows = 0;
+        long pairs_activated = 0;
         long family_transfers = 0;
         double bmc_time = 0;
         double bmc_first_time = 0;
@@ -539,6 +546,32 @@ private:
     void instantiate_templates( const cube& c, const cube& d, const cube& p, int level );
     void seed_families( int level );
     [[nodiscard]] relational_signals filtered_signals( const std::vector< word >& words );
+
+    // Lazy pairs: the group of each signal (-1 for signals of single words),
+    // and per group whether it is defined, what triggers it (two words, or
+    // two state variables of a pair of bits) and its count of co-occurrences.
+    struct pair_group
+    {
+        bool bits;
+        int first;
+        int second;
+        int count = 0;
+        bool active = false;
+    };
+
+    std::vector< int > _signal_group;
+    std::vector< pair_group > _pair_groups;
+    std::unordered_map< int, std::vector< int > > _groups_of_word;
+    std::unordered_map< int, std::vector< int > > _groups_of_bit; // By variable id
+
+    [[nodiscard]] bool signal_active( int k ) const
+    {
+        return _signal_group.empty() || _signal_group[ k ] < 0 || _pair_groups[ _signal_group[ k ] ].active;
+    }
+
+    void setup_pair_groups();
+    void note_arrow( std::span< const literal > c, std::span< const literal > d, std::span< const literal > p );
+    void activate_pair_group( int g );
     [[nodiscard]] bool family_arrow( const proof_obligation& po );
     [[nodiscard]] std::vector< int > family_tag( std::span< const literal > p, int level ) const;
     void transfer_family_condition( const family_condition& condition, int level );

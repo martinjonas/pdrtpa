@@ -136,6 +136,15 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             {
                 options.signals = true;
             }
+            else if ( arg == "--lazy-pairs" )
+            {
+                options.lazy_pairs = true;
+            }
+            else if ( arg.starts_with( "--lazy-pairs=" ) )
+            {
+                options.lazy_pairs = true;
+                options.lazy_pairs_threshold = std::stoi( arg.substr( 13 ) );
+            }
             else if ( arg == "--filter-pairs" )
             {
                 options.filter_pairs = true;
