@@ -197,7 +197,15 @@ void verifier::initialize()
     const auto trans_clauses = static_cast< std::size_t >(
         std::ranges::count( _system->trans().literals(), literal::separator ) );
 
-    if ( _options.slice && _options.structured_trans != nullptr && trans_clauses >= _options.slice_min_clauses )
+    if ( _options.relative_induction )
+    {
+        _ind_solver.assert_formula( _system->trans() );
+        _init_solver.assert_formula( _system->init() );
+    }
+
+    // Slices are built once and would not see lemmas of the invariant.
+    if ( _options.slice && !_options.relative_induction && _options.structured_trans != nullptr &&
+         trans_clauses >= _options.slice_min_clauses )
     {
         constexpr std::size_t max_cached = 4096;
         // Signals of ( X, X' ) are defined in terms of X and X', and among
@@ -584,6 +592,17 @@ bool verifier::solve_obligation_impl( const proof_obligation& po )
         return true;
 
     const auto p_full = signal_values( get_s( po ).literals(), get_t( po ).literals() );
+
+    if ( _options.families )
+    {
+        if ( family_arrow( po ) )
+            return false;
+
+        // Generalization reads the cores of the last (unsatisfiable) query.
+        [[maybe_unused]] const auto sat = has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level(), p_full );
+        assert( !sat );
+    }
+
     auto [ c_vec, d_vec, p_vec, block_at ] =
         generalize_blocked_arrow( get_s( po ).literals(), get_t( po ).literals(), p_full, po.level() );
 
@@ -741,6 +760,10 @@ auto verifier::get_unrolling( int level ) -> unrolling*
         u->steps.push_back( step );
     }
 
+    for ( const auto& clause : _invariant )
+        for ( const auto range : u->states )
+            u->slv.assert_formula( cnf_formula::clause( shift_literals( _system->state_vars(), range, clause ) ) );
+
     return _unrollings.emplace( level, std::move( u ) ).first->second.get();
 }
 
@@ -749,6 +772,14 @@ auto verifier::get_unrolling( int level ) -> unrolling*
 // if the unrolling is too large.
 std::optional< bool > verifier::solve_by_unrolling( const proof_obligation& po )
 {
+    const auto started = std::chrono::steady_clock::now();
+    struct timer
+    {
+        double& total;
+        std::chrono::steady_clock::time_point start;
+        ~timer() { total += std::chrono::duration< double >( std::chrono::steady_clock::now() - start ).count(); }
+    } phase_timer{ _stats.bmc_time, started };
+
     auto* u = get_unrolling( po.level() );
 
     if ( u == nullptr )
@@ -764,7 +795,11 @@ std::optional< bool > verifier::solve_by_unrolling( const proof_obligation& po )
 
     ++_stats.bmc_queries;
 
-    if ( u->slv.query().assume_mapped( s, to_first ).assume_mapped( t, to_last ).is_sat() )
+    const auto first_start = std::chrono::steady_clock::now();
+    const auto path_exists = u->slv.query().assume_mapped( s, to_first ).assume_mapped( t, to_last ).is_sat();
+    _stats.bmc_first_time += std::chrono::duration< double >( std::chrono::steady_clock::now() - first_start ).count();
+
+    if ( path_exists )
     {
         ++_stats.bmc_paths;
 
@@ -802,31 +837,247 @@ std::optional< bool > verifier::solve_by_unrolling( const proof_obligation& po )
         return true;
     }
 
-    // Shrink the cores by a few more calls on the cores alone.
-    auto c = u->slv.get_core_mapped( s, to_first );
-    auto d = u->slv.get_core_mapped( t, to_last );
-
-    for ( int round = 0; round < 2; ++round )
+    // Prefer a relational arrow that is relative to the level below (two
+    // copies of the frames instead of the unrolling): the bits of words are
+    // replaced by the arithmetic signals of the pair, the other bits are
+    // kept, and the signals are reduced by cores and by dropping the least
+    // significant ones first. Such an arrow is an ordinary TPA arrow.
+    if ( !_signals.empty() )
     {
-        const auto size = c.size() + d.size();
+        using kind = relational_signals::kind;
+        const auto plain = [ & ]( literal l )
+        {
+            const auto type = _signals.get( _sig_xx.offset( l.var() ) ).type;
+            return type == kind::equality || type == kind::prefix;
+        };
+        const auto not_word_bit = [ & ]( literal l ){ return !_bit_position.contains( l.var().id() ); };
 
-        if ( u->slv.query().assume_mapped( c, to_first ).assume_mapped( d, to_last ).is_sat() )
-            break;
+        const auto p_full = signal_values( s, t );
+        auto arithmetic = std::vector< literal >{};
+        auto cs = std::vector< literal >{};
+        auto ds = std::vector< literal >{};
+        std::ranges::copy_if( p_full, std::back_inserter( arithmetic ), [ & ]( literal l ){ return !plain( l ); } );
+        std::ranges::copy_if( s, std::back_inserter( cs ), not_word_bit );
+        std::ranges::copy_if( t, std::back_inserter( ds ), not_word_bit );
 
-        c = u->slv.get_core_mapped( c, to_first );
-        d = u->slv.get_core_mapped( d, to_last );
+        const auto relative = [ & ]( std::span< const literal > cc, std::span< const literal > dd,
+                                     std::span< const literal > pp )
+        {
+            ++_stats.bmc_generalization_queries;
+            return excludes_identity( cc, dd, pp ) && !has_edge( cc, dd, pp ) &&
+                   !has_middle_point( cc, dd, po.level(), pp );
+        };
 
-        if ( c.size() + d.size() == size )
-            break;
+        if ( !arithmetic.empty() && excludes_identity( cs, ds, arithmetic ) && !has_edge( cs, ds, arithmetic ) &&
+             !has_middle_point( cs, ds, po.level(), arithmetic ) )
+        {
+            auto [ rc, rd, rp, rlevel ] = generalize_from_core( cs, ds, arithmetic, po.level() );
+
+            // Drop signals in chunks, least significant positions first.
+            auto order = rp;
+            std::ranges::stable_sort( order, std::greater{}, [ & ]( literal l )
+            {
+                return _signals.get( _sig_xx.offset( l.var() ) ).position;
+            } );
+
+            for ( std::size_t chunk = std::max< std::size_t >( 1, order.size() / 2 ), i = 0; i < order.size(); )
+            {
+                auto smaller = rp;
+                const auto stop = std::min( order.size(), i + chunk );
+
+                for ( auto j = i; j < stop; ++j )
+                    std::erase( smaller, order[ j ] );
+
+                if ( smaller.size() < rp.size() && relative( rc, rd, smaller ) )
+                {
+                    rp = std::move( smaller );
+                    i = stop;
+                }
+                else if ( chunk > 1 )
+                    chunk /= 2;
+                else
+                    i = stop;
+            }
+
+            for ( auto* side : { &rc, &rd } )
+            {
+                for ( std::size_t i = 0; i < side->size(); )
+                {
+                    auto smaller = *side;
+                    smaller.erase( smaller.begin() + static_cast< std::ptrdiff_t >( i ) );
+
+                    if ( side == &rc ? relative( smaller, rd, rp ) : relative( rc, smaller, rp ) )
+                        *side = std::move( smaller );
+                    else
+                        ++i;
+                }
+            }
+
+            ++_stats.relational_arrows;
+            logger::log_line_debug( "{}: relative arrow c = {}, d = {}", rlevel, cube{ rc, is_sorted }.to_string(),
+                                    cube{ rd, is_sorted }.to_string() );
+            block_arrow_at( cube{ std::move( rc ), is_sorted }, cube{ std::move( rd ), is_sorted },
+                            cube{ std::move( rp ), is_sorted }, rlevel );
+            return false;
+        }
     }
 
-    logger::log_line_debug( "{}: c = {} (bmc)", po.level(), cube{ c, is_sorted }.to_string() );
-    logger::log_line_debug( "{}  d = {}", std::string( std::to_string( po.level() ).size(), ' '), cube{ d, is_sorted }.to_string() );
+    // The level below lacks facts for the relational arrow: solve the
+    // obligation by splitting as usual, which learns them (sub-obligations
+    // are again decided by unrolling first).
+    return {};
+}
 
-    _max_exact_level = std::max( _max_exact_level, po.level() );
-    block_arrow_at( cube{ std::move( c ), is_sorted }, cube{ std::move( d ), is_sorted }, cube{}, po.level() );
+// Block the obligation (s, t) by a family of its level that did not hold on
+// its own but which the pair violates: the arrow ( s, t, p ) holds (s does not
+// reach t at all), and generalizing it from cores keeps the relation p while
+// c and d become the condition under which it holds (e.g. validity of the
+// states). Returns false if no family applies.
+bool verifier::family_arrow( const proof_obligation& po )
+{
+    const auto it = _family_pool.find( po.level() );
+
+    if ( it == _family_pool.end() || po.level() < 1 )
+        return false;
+
+    const auto& s_full = get_s( po ).literals();
+    const auto& t_full = get_t( po ).literals();
+    const auto p_full = signal_values( s_full, t_full );
+    auto tries = 0;
+
+    // The relation replaces the values of words: only the other bits of s
+    // and t can become the condition of the arrow.
+    const auto not_word_bit = [ & ]( literal l ){ return !_bit_position.contains( l.var().id() ); };
+    auto s = std::vector< literal >{};
+    auto t = std::vector< literal >{};
+    std::ranges::copy_if( s_full, std::back_inserter( s ), not_word_bit );
+    std::ranges::copy_if( t_full, std::back_inserter( t ), not_word_bit );
+
+    for ( const auto& p : it->second )
+    {
+        const auto violated = std::ranges::all_of( p, [ & ]( literal lit )
+        {
+            return std::ranges::binary_search( p_full, lit, cube_literal_lt );
+        } );
+
+        if ( !violated )
+            continue;
+
+        if ( ++tries > 4 )
+            break;
+
+        if ( !excludes_identity( s, t, p ) || has_edge( s, t, p ) || has_middle_point( s, t, po.level(), p ) )
+            continue;
+
+        auto [ c, d, gp, level ] = generalize_from_core( s, t, p, po.level() );
+
+        ++_stats.family_arrows;
+        logger::log_line_debug( "{}: family arrow c = {}, d = {}", level, cube{ c, is_sorted }.to_string(),
+                                cube{ d, is_sorted }.to_string() );
+        block_arrow_at( cube{ std::move( c ), is_sorted }, cube{ std::move( d ), is_sorted },
+                        cube{ std::move( gp ), is_sorted }, level );
+        return true;
+    }
 
     return false;
+}
+
+// Is ~u implied by I and inductive relative to the invariant, i.e. are
+// I /\ u and Inv /\ ~u /\ T /\ u' unsatisfiable?
+bool verifier::is_relatively_inductive( std::span< const literal > u )
+{
+    if ( _init_solver.query().assume( u ).is_sat() )
+        return false;
+
+    const auto negated = [ & ]
+    {
+        auto clause = std::vector< literal >{};
+
+        for ( const auto lit : u )
+            clause.push_back( !lit );
+
+        return clause;
+    }();
+
+    return !_ind_solver.query().constrain_clause( negated ).assume( prime( u ) ).is_sat();
+}
+
+// Try to exclude the cube u of states by a lemma of the invariant: if ~u is
+// inductive relative to the invariant, shrink u (by the core of the
+// consecution query and by dropping literals, as in IC3) and add the
+// resulting clause.
+bool verifier::learn_invariant( std::span< const literal > u_span )
+{
+    auto u = std::vector< literal >( u_span.begin(), u_span.end() );
+
+    if ( u.empty() || !_ind_tried.insert( u ).second )
+        return false;
+
+    ++_stats.invariant_tries;
+
+    if ( !is_relatively_inductive( u ) )
+        return false;
+
+    // Shrink by cores of the consecution query while ~u stays inductive.
+    for ( int round = 0; round < 4; ++round )
+    {
+        auto core = _ind_solver.get_core_mapped( u, [ & ]( literal lit ){ return prime( lit ); } );
+
+        if ( core.size() == u.size() || core.empty() || !is_relatively_inductive( core ) )
+            break;
+
+        u = std::move( core );
+    }
+
+    // Drop single literals (a bounded number of attempts).
+    for ( std::size_t i = 0, attempts = 0; i < u.size() && attempts < 16; ++attempts )
+    {
+        auto smaller = u;
+        smaller.erase( smaller.begin() + static_cast< std::ptrdiff_t >( i ) );
+
+        if ( !smaller.empty() && is_relatively_inductive( smaller ) )
+            u = std::move( smaller );
+        else
+            ++i;
+    }
+
+    auto clause = std::vector< literal >{};
+
+    for ( const auto lit : u )
+        clause.push_back( !lit );
+
+    ++_stats.invariant_lemmas;
+    logger::log_line_debug( "invariant: {}", cube{ u, is_sorted }.to_string() );
+    add_invariant( clause );
+
+    return true;
+}
+
+// Constrain every copy of the state variables in every solver by the clause.
+void verifier::add_invariant( std::span< const literal > clause )
+{
+    const auto on = [ & ]( variable_range range )
+    {
+        return cnf_formula::clause( shift_literals( _system->state_vars(), range, clause ) );
+    };
+
+    _invariant.emplace_back( clause.begin(), clause.end() );
+
+    _ind_solver.assert_formula( on( _system->state_vars() ) );
+
+    for ( auto* slv : { &_error_solver, &_one_step_solver, &_two_steps_solver, &_consecution_solver } )
+    {
+        slv->assert_formula( on( _system->state_vars() ) );
+        slv->assert_formula( on( _system->next_state_vars() ) );
+    }
+
+    _two_steps_solver.assert_formula( on( _middle_state_vars ) );
+    _consecution_solver.assert_formula( on( _middle_state_vars ) );
+
+    for ( auto& [ level, u ] : _unrollings )
+        if ( u )
+            for ( const auto range : u->states )
+                u->slv.assert_formula( on( range ) );
 }
 
 // Lemma families that are instantiated at every level k: for every word, the
@@ -839,183 +1090,76 @@ void verifier::seed_families( int level )
     if ( !_options.families || !_signals.has_differences() )
         return;
 
-    const auto empty = std::vector< literal >{};
-
-    // Literals of state variables that are not bits of words (e.g. reset
-    // and validity monitors), used as guards of families that fail without.
-    // Guards are single literals and, for at most four such variables, all
-    // their full assignments (e.g. "valid and out of reset").
-    auto guards = std::vector< std::vector< literal > >{};
-    auto monitors = std::vector< variable >{};
-
-    for ( const auto var : _system->state_vars() )
+    struct timer
     {
-        if ( _bit_position.contains( var.id() ) )
-            continue;
+        double& total;
+        std::chrono::steady_clock::time_point start;
+        ~timer() { total += std::chrono::duration< double >( std::chrono::steady_clock::now() - start ).count(); }
+    } phase_timer{ _stats.seed_time, std::chrono::steady_clock::now() };
 
-        monitors.push_back( var );
-        guards.push_back( { literal{ var, true } } );
-        guards.push_back( { literal{ var, false } } );
-    }
-
-    if ( monitors.size() >= 2 && monitors.size() <= 4 )
-    {
-        for ( unsigned m = 0; m < ( 1u << monitors.size() ); ++m )
-        {
-            auto g = std::vector< literal >{};
-
-            for ( std::size_t i = 0; i < monitors.size(); ++i )
-                g.emplace_back( monitors[ i ], ( ( m >> i ) & 1 ) != 0 );
-
-            guards.push_back( std::move( g ) );
-        }
-    }
-
-    const auto attempt_once = [ & ]( std::vector< literal > c, std::vector< literal > d, std::vector< literal > p )
-    {
-        std::ranges::sort( c, cube_literal_lt );
-        std::ranges::sort( d, cube_literal_lt );
-        std::ranges::sort( p, cube_literal_lt );
-
-        if ( find_conflict_sorted( c, c ).has_value() || std::ranges::adjacent_find( c, []( literal a, literal b )
-                 { return a.var() == b.var(); } ) != c.end() ||
-             std::ranges::adjacent_find( d, []( literal a, literal b ){ return a.var() == b.var(); } ) != d.end() )
-            return false;
-
-        ++_stats.families_tried;
-
-        if ( _options.debug_families )
-        {
-            auto names = std::string{};
-
-            for ( const auto lit : p )
-                names += std::format( "{}{} ", lit.positive() ? "" : "¬", _signals.name( _sig_xx.offset( lit.var() ) ) );
-
-            logger::log_line_debug( "family {}: c = {} d = {} p = {}", level, cube{ c, is_sorted }.to_string(),
-                                    cube{ d, is_sorted }.to_string(), names );
-        }
-
-        if ( !excludes_identity( c, d, p ) || has_edge( c, d, p ) || has_middle_point( c, d, level, p ) )
-            return false;
-
-        ++_stats.families_blocked;
-        block_arrow_at( cube{ std::move( c ), is_sorted }, cube{ std::move( d ), is_sorted },
-                        cube{ std::move( p ), is_sorted }, level );
-        return true;
-    };
-
-    // Is the arrow (or a stronger one) already at the level (e.g. pushed
-    // there by propagation)?
-    const auto present = [ & ]( std::vector< literal > c, std::vector< literal > d, std::vector< literal > p )
-    {
-        std::ranges::sort( c, cube_literal_lt );
-        std::ranges::sort( d, cube_literal_lt );
-        std::ranges::sort( p, cube_literal_lt );
-
-        const auto cc = cube{ c, is_sorted };
-        const auto dc = cube{ d, is_sorted };
-        const auto pc = cube{ p, is_sorted };
-
-        for ( int j = level; j <= depth(); ++j )
-            for ( const auto& a : _trace_blocked_arrows[ j ] )
-                if ( cc.subsumes( a.c ) && dc.subsumes( a.d ) && pc.subsumes( a.p ) )
-                    return true;
-
-        return false;
-    };
-
-    const auto with_guard = [ & ]( std::vector< literal > v, int g )
-    {
-        if ( g >= 0 )
-            for ( const auto l : guards[ g ] )
-                if ( std::ranges::find( v, l ) == v.end() )
-                    v.push_back( l );
-        return v;
-    };
+    // Candidates are unguarded relations. One that does not hold (e.g.
+    // because some states, such as invalid ones, behave differently) is kept
+    // in the pool of the level: obligations that violate it later try it as
+    // the relational part of their arrow, with c and d (the guard) learned
+    // from the obligation (see family_arrow).
+    auto& pool = _family_pool[ level ];
+    pool.clear();
 
     const auto attempt_arrow = [ & ]( std::vector< literal > c, std::vector< literal > d, std::vector< literal > p )
     {
+        std::ranges::sort( c, cube_literal_lt );
+        std::ranges::sort( d, cube_literal_lt );
+        std::ranges::sort( p, cube_literal_lt );
+
         auto key = c;
         key.push_back( literal::separator );
         key.insert( key.end(), d.begin(), d.end() );
         key.push_back( literal::separator );
         key.insert( key.end(), p.begin(), p.end() );
 
-        const auto previous = _family_outcomes.find( key );
-
         // A candidate that failed at a lower level fails here too.
-        if ( previous != _family_outcomes.end() && !previous->second.has_value() )
-            return false;
+        const auto previous = _family_outcomes.find( key );
+        const auto failed_before = previous != _family_outcomes.end() && !previous->second;
 
-        const auto try_guard = [ & ]( int g )
+        if ( !failed_before )
         {
-            const auto gc = with_guard( c, g );
-            const auto gd = with_guard( d, g );
+            const auto cc = cube{ c, is_sorted };
+            const auto dc = cube{ d, is_sorted };
+            const auto pc = cube{ p, is_sorted };
 
-            if ( present( gc, gd, p ) )
-                return true;
+            // Already at the level (e.g. pushed there by propagation)?
+            for ( int j = level; j <= depth(); ++j )
+                for ( const auto& a : _trace_blocked_arrows[ j ] )
+                    if ( cc.subsumes( a.c ) && dc.subsumes( a.d ) && pc.subsumes( a.p ) )
+                        return true;
 
-            return attempt_once( gc, gd, p );
-        };
+            ++_stats.families_tried;
 
-        auto first = -1;
-
-        if ( previous != _family_outcomes.end() )
-        {
-            first = *previous->second;
-
-            if ( try_guard( first ) )
-                return true;
-        }
-
-        if ( first != -1 && try_guard( -1 ) )
-        {
-            _family_outcomes[ key ] = -1;
-            return true;
-        }
-
-        if ( first == -1 && previous == _family_outcomes.end() && try_guard( -1 ) )
-        {
-            _family_outcomes[ key ] = -1;
-            return true;
-        }
-
-        if ( guards.size() <= 24 )
-        {
-            // Guards consistent with the error states first (most specific
-            // first), then the most successful ones; once some guard
-            // worked, only two of the others are tried.
-            _guard_successes.resize( guards.size(), 0 );
-            auto order = _preferred_guards;
-            auto rest = std::vector< int >{};
-
-            for ( int g = 0; g < static_cast< int >( guards.size() ); ++g )
-                if ( std::ranges::find( order, g ) == order.end() )
-                    rest.push_back( g );
-
-            std::ranges::stable_sort( rest, std::greater{}, [ & ]( int g ){ return _guard_successes[ g ]; } );
-            order.insert( order.end(), rest.begin(), rest.end() );
-
-            const auto any_success = std::ranges::any_of( _guard_successes, []( int n ){ return n > 0; } );
-            const auto limit = any_success ? std::min( _preferred_guards.size() + 2, order.size() ) : order.size();
-
-            for ( std::size_t i = 0; i < limit; ++i )
+            if ( _options.debug_families )
             {
-                const auto g = order[ i ];
+                auto names = std::string{};
 
-                if ( g == first )
-                    continue;
+                for ( const auto lit : p )
+                    names += std::format( "{}{} ", lit.positive() ? "" : "¬", _signals.name( _sig_xx.offset( lit.var() ) ) );
 
-                if ( try_guard( g ) )
-                {
-                    ++_guard_successes[ g ];
-                    _family_outcomes[ key ] = g;
-                    return true;
-                }
+                logger::log_line_debug( "family {}: p = {}", level, names );
             }
+
+            if ( excludes_identity( c, d, p ) && !has_edge( c, d, p ) && !has_middle_point( c, d, level, p ) )
+            {
+                ++_stats.families_blocked;
+                _family_outcomes[ key ] = true;
+                block_arrow_at( cube{ std::move( c ), is_sorted }, cube{ std::move( d ), is_sorted },
+                                cube{ std::move( p ), is_sorted }, level );
+                return true;
+            }
+
+            _family_outcomes[ key ] = false;
         }
 
-        _family_outcomes[ key ] = std::nullopt;
+        if ( c.empty() && d.empty() && excludes_identity( c, d, p ) )
+            pool.push_back( std::move( p ) );
+
         return false;
     };
 
@@ -1023,34 +1167,6 @@ void verifier::seed_families( int level )
 
     const auto sig = [ & ]( int k, bool positive ){ return literal{ _sig_xx.nth( k ), positive }; };
     const auto& words = _signals.words();
-
-    if ( _preferred_guards.empty() && !guards.empty() )
-    {
-        auto slv = solver{};
-        slv.assert_formula( _system->error() );
-
-        for ( int g = static_cast< int >( guards.size() ) - 1; g >= 0; --g )
-            if ( slv.query().assume( guards[ g ] ).is_sat() )
-                _preferred_guards.push_back( g );
-
-        // Most specific (full assignments) first.
-        std::ranges::stable_sort( _preferred_guards, std::greater{}, [ & ]( int g ){ return guards[ g ].size(); } );
-    }
-
-    // The automaton of the monitors (e.g. reset and validity): which full
-    // assignments cannot reach which. Guarded families are only relative
-    // to the level below if it knows that middle points keep the guard.
-    if ( monitors.size() >= 1 && monitors.size() <= 4 )
-    {
-        const auto full = std::vector< std::vector< literal > >( guards.end() - ( monitors.size() >= 2 ? ( 1 << monitors.size() ) : 0 ),
-                                                                 guards.end() );
-        const auto& assignments = monitors.size() >= 2 ? full : guards;
-
-        for ( const auto& from : assignments )
-            for ( const auto& to : assignments )
-                if ( from != to )
-                    attempt_once( from, to, {} );
-    }
 
     for ( int w = 0; w < static_cast< int >( words.size() ); ++w )
     {
@@ -1477,7 +1593,14 @@ bool verifier::has_split_path( const proof_obligation& po )
         const auto left = _cexes.make( get_s( po ), cube{ std::move( u ), is_sorted } );
 
         if ( !solve_obligation( { left, po.level() - 1 } ) )
+        {
+            // The middle points are not reachable from s in time; perhaps
+            // they are not reachable at all.
+            if ( _options.relative_induction )
+                learn_invariant( _cexes.get( left ).t_state_vars.literals() );
+
             continue;
+        }
 
         assert( _cexes.get( left ).reached.has_value() );
 
@@ -2319,12 +2442,23 @@ void verifier::log_stats() const
             _stats.templates_blocked, _stats.templates_tried, _stats.difference_abstractions,
             _stats.cross_abstractions );
         logger::log_line_loud( "Families: {} of {} blocked", _stats.families_blocked, _stats.families_tried );
-    logger::log_line_loud( "BMC: {} queries, {} paths", _stats.bmc_queries, _stats.bmc_paths );
+    logger::log_line_loud( "BMC: {} queries, {} paths, {:.2f} s ({:.2f} s first queries, {} generalization queries); "
+                           "seeding {:.2f} s, propagation {:.2f} s", _stats.bmc_queries, _stats.bmc_paths, _stats.bmc_time,
+                           _stats.bmc_first_time, _stats.bmc_generalization_queries, _stats.seed_time, _stats.propagate_time );
+    logger::log_line_loud( "Family arrows: {}, invariant: {} lemmas of {} tries", _stats.family_arrows,
+                           _stats.invariant_lemmas, _stats.invariant_tries );
 }
 
 // Returns true if the system has been proven safe by finding an invariant.
 bool verifier::propagate()
 {
+    struct timer
+    {
+        double& total;
+        std::chrono::steady_clock::time_point start;
+        ~timer() { total += std::chrono::duration< double >( std::chrono::steady_clock::now() - start ).count(); }
+    } phase_timer{ _stats.propagate_time, std::chrono::steady_clock::now() };
+
     logger::log_line_debug( "Propagating to level {}", depth() );
 
     assert( depth() < _trace_blocked_arrows.size() );
@@ -2352,12 +2486,9 @@ bool verifier::propagate()
         }
 
         // An empty level i means TF[ i ] = TF[ i + 1 ] and thus that TF[ i ]
-        // is transitive, provided that every arrow above level i is excluded
-        // by the composition of the level below. Arrows blocked by bounded
-        // model checking are exact but not necessarily relative, so
-        // convergence is only concluded at and above the highest level
-        // that received one (an arrow at level i itself does not matter).
-        if ( i >= _max_exact_level && _trace_blocked_arrows[ i ].empty() )
+        // is transitive, since every arrow above level i is excluded by the
+        // composition of the level below (all arrows are relative).
+        if ( _trace_blocked_arrows[ i ].empty() )
             return true;
     }
 

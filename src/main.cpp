@@ -154,6 +154,10 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             {
                 options.debug_families = true;
             }
+            else if ( arg == "--rel-ind" )
+            {
+                options.relative_induction = true;
+            }
             else if ( arg.starts_with( "--init-steps=" ) )
             {
                 options.init_steps = std::stoi( arg.substr( 13 ) );

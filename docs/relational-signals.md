@@ -165,3 +165,43 @@ need guards against wrap-around, invalid states and the reset sequence of
 the benchmark encoding, and facts that hold only on reachable states are
 not expressible. Next: TPA on T restricted to a relatively inductive
 state invariant.
+
+### Without guard heuristics, with relative induction (`--rel-ind`)
+
+The guard machinery (monitor automaton, guard cubes ranked by success and
+by consistency with the error states) overfitted the benchmark encoding and
+was replaced by one principle: the values of words are replaced by
+relational signals, and the cores decide which other bits remain as the
+condition of an arrow.
+
+* Families are only tried unguarded; the failing ones are pooled per level.
+  An obligation that violates a pooled family p is blocked by ( s, t, p ),
+  where only the non-word bits of s and t are kept and then reduced by cores.
+* `--bmc=L` only decides obligations (and records paths). A refutation is
+  generalized relative to the level below (two copies of the frames, not
+  the unrolling): word bits are replaced by the arithmetic signals of the
+  pair, which are reduced by cores and by dropping the least significant
+  ones first. If that arrow is not relative, the obligation is split as
+  usual and the level below learns the missing facts. All arrows are
+  relative, so convergence is checked at every level.
+* `--rel-ind`: a state invariant Inv is learned IC3-style (relative
+  consecution, core shrinking, literal dropping) from middle points whose
+  left half fails, and every solver and unrolling constrains every copy of
+  the state variables by Inv, i.e. TPA runs on Inv /\ T /\ Inv'.
+
+Results (60 s; 120 s on the HWMCC dev set; all witnesses validated),
+`--families --bmc=5 --init-steps=2 --rel-ind`:
+
+| set (instances)  | this | `--signals` | defaults | rIC3 IC3 |
+|------------------|------|-------------|----------|----------|
+| multiphase (52)  | 23   | 21          | 18       | 25       |
+| motivation (64)  | 39   | 56          | 11       |          |
+| HWMCC dev (20)   | 4    | 4           | 5        |          |
+
+Newly solved multiphase instances include s_split_51 (not solved by rIC3)
+and the deep unsafe ones (48, 49, 52, 54: 10002-16002 steps). The
+motivation regression comes with difference signals (`--diff-signals`
+alone: 36 vs. 51). On very large designs, the copies of T for
+`--init-steps` and `--rel-ind` exhaust memory (Problem17, 1.7M gates).
+Open: s_split_44 and 02 reach the needed level quickly, but the top-level
+search re-derives the phase relations obligation by obligation.

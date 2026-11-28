@@ -13,6 +13,8 @@
 #include <memory>
 #include <functional>
 #include <unordered_map>
+#include <set>
+#include <chrono>
 
 using cex_handle = std::size_t;
 
@@ -121,17 +123,24 @@ struct verifier_options
     // dominance between words ( y' - y <= x' - x ).
     bool families = false;
 
-    // Obligations at levels 1, ..., bmc_levels are solved directly on an
-    // unrolling of 2^level steps (each of them a step of T or a stutter)
-    // instead of by splitting. Refutations block the arrow given by the
-    // cores over s and t; paths are recorded in one go. Levels whose
-    // unrolling would exceed bmc_max_literals are split as usual.
+    // Obligations at levels 1, ..., bmc_levels are decided first on an
+    // unrolling of 2^level steps (each of them a step of T or a stutter):
+    // paths are recorded in one go. A refutation is generalized to a
+    // relational arrow relative to the level below if possible (bits of
+    // words replaced by signals); otherwise the obligation is split as
+    // usual. Levels whose unrolling would exceed bmc_max_literals are only
+    // split.
     int bmc_levels = 0;
 
     // Start the search after this many steps: the error query asks for a
     // path of init_steps steps from I followed by TF[ k ], and shorter
     // counterexamples are found by bounded model checking up front.
     int init_steps = 0;
+
+    // Run TPA on Inv( X ) /\ T /\ Inv( X' ) for a state invariant Inv that
+    // is learned by relative induction from the middle points that turn
+    // out to be unreachable (see learn_invariant).
+    bool relative_induction = false;
     bool debug_families = false; // Log every family candidate
     std::size_t bmc_max_literals = 4'000'000;
 };
@@ -215,16 +224,19 @@ private:
 
     std::map< int, std::unique_ptr< unrolling > > _unrollings;
 
-    // Outcomes of family candidates (keyed by c, d and p of the unguarded
-    // candidate) at the previous level: the index of the guard that made
-    // it hold (-1 for none), or nothing if it failed.
-    std::map< std::vector< literal >, std::optional< int > > _family_outcomes;
-    std::vector< int > _guard_successes;
-    std::vector< int > _preferred_guards; // Guards consistent with the error states
+    // Outcomes of family candidates (keyed by c, d and p) at lower levels.
+    std::map< std::vector< literal >, bool > _family_outcomes;
 
-    // The highest level at which an exact (not necessarily relative) arrow
-    // was blocked by bounded model checking.
-    int _max_exact_level = 0;
+    // Families that did not hold at a level (the relational parts p).
+    std::map< int, std::vector< std::vector< literal > > > _family_pool;
+
+    // The state invariant: clauses over X, each inductive relative to the
+    // previous ones (and implied by I).
+    std::vector< std::vector< literal > > _invariant;
+    solver _ind_solver;  // Inv( X ) /\ T( X, Y, X' )
+    solver _init_solver; // I( X )
+    std::set< std::vector< literal > > _ind_tried;
+
 
     // The prefix of init_steps steps in the error solver: copies of the
     // state variables (the last one being X) and of the inputs, and the
@@ -277,6 +289,14 @@ private:
         long families_tried = 0;
         long families_blocked = 0;
         long bmc_queries = 0;
+        long family_arrows = 0;
+        double bmc_time = 0;
+        double bmc_first_time = 0;
+        long bmc_generalization_queries = 0;
+        double seed_time = 0;
+        double propagate_time = 0;
+        long invariant_tries = 0;
+        long invariant_lemmas = 0;
         long bmc_paths = 0;
         long difference_abstractions = 0;
         long cross_abstractions = 0;
@@ -477,6 +497,10 @@ private:
     void block_arrow_at( cube c, cube d, cube p, int level, int start_from = 1 );
     void instantiate_templates( const cube& c, const cube& d, const cube& p, int level );
     void seed_families( int level );
+    [[nodiscard]] bool family_arrow( const proof_obligation& po );
+    bool learn_invariant( std::span< const literal > u );
+    [[nodiscard]] bool is_relatively_inductive( std::span< const literal > u );
+    void add_invariant( std::span< const literal > clause );
     [[nodiscard]] unrolling* get_unrolling( int level );
     [[nodiscard]] std::optional< bool > solve_by_unrolling( const proof_obligation& po );
     [[nodiscard]] std::optional< std::vector< literal > > shift_bits( std::span< const literal > lits, int word,
