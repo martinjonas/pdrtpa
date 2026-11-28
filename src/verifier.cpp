@@ -430,7 +430,7 @@ std::optional< cex_handle > verifier::get_error_cex()
     assert( depth() >= 1 );
 
     if ( _error_solver.query()
-        .assume( activators_from( depth() ) )
+        .assume( activators_from( _options.root_slack ? depth() - 1 : depth() ) )
         .is_sat() )
     {
         if ( _options.init_steps > 0 )
@@ -953,7 +953,7 @@ bool verifier::family_arrow( const proof_obligation& po )
     std::ranges::copy_if( s_full, std::back_inserter( s ), not_word_bit );
     std::ranges::copy_if( t_full, std::back_inserter( t ), not_word_bit );
 
-    for ( const auto& p : it->second )
+    for ( const auto& [ p, tag ] : it->second )
     {
         const auto violated = std::ranges::all_of( p, [ & ]( literal lit )
         {
@@ -974,12 +974,89 @@ bool verifier::family_arrow( const proof_obligation& po )
         ++_stats.family_arrows;
         logger::log_line_debug( "{}: family arrow c = {}, d = {}", level, cube{ c, is_sorted }.to_string(),
                                 cube{ d, is_sorted }.to_string() );
+
+        const auto condition = family_condition{ c, d, tag };
+
         block_arrow_at( cube{ std::move( c ), is_sorted }, cube{ std::move( d ), is_sorted },
                         cube{ std::move( gp ), is_sorted }, level );
+
+        // The same condition likely makes the family hold at other levels.
+        const auto known = std::ranges::any_of( _family_conditions, [ & ]( const family_condition& f )
+        {
+            return f.c == condition.c && f.d == condition.d && f.tag == condition.tag;
+        } );
+
+        if ( !known )
+        {
+            _family_conditions.push_back( condition );
+
+            for ( int j = 1; j <= depth(); ++j )
+                if ( j != level )
+                    transfer_family_condition( condition, j );
+        }
+
         return true;
     }
 
     return false;
+}
+
+// A tag of a family that does not depend on the level: the kinds, words,
+// polarities and positions of its signals, where positions of difference
+// bits are taken relative to the level (doubling the number of steps shifts
+// a bound on a difference by one bit).
+std::vector< int > verifier::family_tag( std::span< const literal > p, int level ) const
+{
+    auto tag = std::vector< int >{};
+
+    for ( const auto lit : p )
+    {
+        const auto& sig = _signals.get( _sig_xx.offset( lit.var() ) );
+        const auto relative = sig.type == relational_signals::kind::difference;
+
+        tag.push_back( static_cast< int >( sig.type ) );
+        tag.push_back( sig.word );
+        tag.push_back( sig.other_word );
+        tag.push_back( sig.threshold );
+        tag.push_back( lit.positive() ? 1 : 0 );
+        tag.push_back( relative ? sig.position + level : sig.position );
+    }
+
+    return tag;
+}
+
+// Try the condition of a family arrow for the families of the same tag at
+// the level, blocking those arrows that are relative to the level below.
+void verifier::transfer_family_condition( const family_condition& condition, int level )
+{
+    const auto it = _family_pool.find( level );
+
+    if ( it == _family_pool.end() )
+        return;
+
+    for ( const auto& [ q, tag ] : it->second )
+    {
+        if ( tag != condition.tag )
+            continue;
+
+        auto key = condition.c;
+        key.push_back( literal::separator );
+        key.insert( key.end(), condition.d.begin(), condition.d.end() );
+        key.push_back( literal::separator );
+        key.insert( key.end(), q.begin(), q.end() );
+        key.push_back( literal::separator );
+        key.emplace_back( variable{ level }, true );
+
+        if ( !_family_transfers_tried.insert( key ).second )
+            continue;
+
+        if ( !excludes_identity( condition.c, condition.d, q ) || has_edge( condition.c, condition.d, q ) ||
+             has_middle_point( condition.c, condition.d, level, q ) )
+            continue;
+
+        ++_stats.family_transfers;
+        block_arrow_at( cube{ condition.c, is_sorted }, cube{ condition.d, is_sorted }, cube{ q, is_sorted }, level );
+    }
 }
 
 // Is ~u implied by I and inductive relative to the invariant, i.e. are
@@ -1158,7 +1235,10 @@ void verifier::seed_families( int level )
         }
 
         if ( c.empty() && d.empty() && excludes_identity( c, d, p ) )
-            pool.push_back( std::move( p ) );
+        {
+            auto tag = family_tag( p, level );
+            pool.push_back( { std::move( p ), std::move( tag ) } );
+        }
 
         return false;
     };
@@ -1273,6 +1353,10 @@ void verifier::seed_families( int level )
                 attempt_arrow( { literal{ words[ guard ].bits[ b ], true } }, { literal{ words[ guard ].bits[ b ], true } },
                                { sig( _signals.cross_prefix_index( k, n - 1 ), false ) } );
     }
+
+    // Conditions learned for families at other levels.
+    for ( const auto& condition : std::vector( _family_conditions ) )
+        transfer_family_condition( condition, level );
 }
 
 // A relational arrow often states a fact that holds for other positions of
@@ -2445,8 +2529,8 @@ void verifier::log_stats() const
     logger::log_line_loud( "BMC: {} queries, {} paths, {:.2f} s ({:.2f} s first queries, {} generalization queries); "
                            "seeding {:.2f} s, propagation {:.2f} s", _stats.bmc_queries, _stats.bmc_paths, _stats.bmc_time,
                            _stats.bmc_first_time, _stats.bmc_generalization_queries, _stats.seed_time, _stats.propagate_time );
-    logger::log_line_loud( "Family arrows: {}, invariant: {} lemmas of {} tries", _stats.family_arrows,
-                           _stats.invariant_lemmas, _stats.invariant_tries );
+    logger::log_line_loud( "Family arrows: {} ({} transferred), invariant: {} lemmas of {} tries", _stats.family_arrows,
+                           _stats.family_transfers, _stats.invariant_lemmas, _stats.invariant_tries );
 }
 
 // Returns true if the system has been proven safe by finding an invariant.
@@ -2488,7 +2572,9 @@ bool verifier::propagate()
         // An empty level i means TF[ i ] = TF[ i + 1 ] and thus that TF[ i ]
         // is transitive, since every arrow above level i is excluded by the
         // composition of the level below (all arrows are relative).
-        if ( _trace_blocked_arrows[ i ].empty() )
+        // The error must also be unreachable with TF[ i ]; with root slack,
+        // that was checked only for levels below the previous depth.
+        if ( _trace_blocked_arrows[ i ].empty() && ( !_options.root_slack || i < depth() - 1 ) )
             return true;
     }
 

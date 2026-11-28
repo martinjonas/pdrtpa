@@ -154,6 +154,10 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             {
                 options.debug_families = true;
             }
+            else if ( arg == "--root-slack" )
+            {
+                options.root_slack = true;
+            }
             else if ( arg == "--rel-ind" )
             {
                 options.relative_induction = true;

@@ -141,6 +141,12 @@ struct verifier_options
     // is learned by relative induction from the middle points that turn
     // out to be unreachable (see learn_invariant).
     bool relative_induction = false;
+
+    // Find counterexample candidates with TF[ k - 1 ] but solve them with
+    // 2^k steps (k = depth): paths close to the bound of a level need nearly
+    // exact middle points, which twice the bound avoids. A refuted candidate
+    // is blocked at level k, which excludes it from TF[ k - 1 ] as well.
+    bool root_slack = false;
     bool debug_families = false; // Log every family candidate
     std::size_t bmc_max_literals = 4'000'000;
 };
@@ -227,8 +233,27 @@ private:
     // Outcomes of family candidates (keyed by c, d and p) at lower levels.
     std::map< std::vector< literal >, bool > _family_outcomes;
 
-    // Families that did not hold at a level (the relational parts p).
-    std::map< int, std::vector< std::vector< literal > > > _family_pool;
+    // Families that did not hold at a level (the relational parts p), with
+    // their level-independent tags (see family_tag).
+    struct pooled_family
+    {
+        std::vector< literal > p;
+        std::vector< int > tag;
+    };
+
+    std::map< int, std::vector< pooled_family > > _family_pool;
+
+    // Conditions (c, d) under which a family (by tag) was found to hold at
+    // some level; they are tried for the same family at all levels.
+    struct family_condition
+    {
+        std::vector< literal > c;
+        std::vector< literal > d;
+        std::vector< int > tag;
+    };
+
+    std::vector< family_condition > _family_conditions;
+    std::set< std::vector< literal > > _family_transfers_tried;
 
     // The state invariant: clauses over X, each inductive relative to the
     // previous ones (and implied by I).
@@ -290,6 +315,7 @@ private:
         long families_blocked = 0;
         long bmc_queries = 0;
         long family_arrows = 0;
+        long family_transfers = 0;
         double bmc_time = 0;
         double bmc_first_time = 0;
         long bmc_generalization_queries = 0;
@@ -498,6 +524,8 @@ private:
     void instantiate_templates( const cube& c, const cube& d, const cube& p, int level );
     void seed_families( int level );
     [[nodiscard]] bool family_arrow( const proof_obligation& po );
+    [[nodiscard]] std::vector< int > family_tag( std::span< const literal > p, int level ) const;
+    void transfer_family_condition( const family_condition& condition, int level );
     bool learn_invariant( std::span< const literal > u );
     [[nodiscard]] bool is_relatively_inductive( std::span< const literal > u );
     void add_invariant( std::span< const literal > clause );
