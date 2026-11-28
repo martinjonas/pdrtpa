@@ -70,5 +70,5 @@ transition_system simplify( const transition_system& system )
 {
     return transition_system{ system.input_vars(), system.state_vars(), system.next_state_vars(), system.aux_vars(),
         system.initial_cube(), simplify_init( system ), simplify_trans( system ), simplify_error( system ),
-        system.words() };
+        system.words(), system.latch_resets(), system.latch_vars() };
 }

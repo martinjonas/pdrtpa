@@ -194,6 +194,9 @@ private:
     std::vector< literal > _trace_activators;
     cex_pool _cexes;
 
+    // The initial state of the last counterexample found.
+    std::vector< literal > _cex_initial_state;
+
     // Reachability facts, keyed by the (concrete) source state. Such facts
     // are concrete and therefore remain valid forever.
     struct reach_fact
@@ -449,6 +452,10 @@ public:
     ~verifier() = default;
 
     [[nodiscard]] result_t run();
+
+    // The initial state (over state variables) of the counterexample
+    // returned by run(), if any.
+    [[nodiscard]] const std::vector< literal >& counterexample_initial_state() const { return _cex_initial_state; }
 
     void log_stats() const;
 };

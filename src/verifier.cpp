@@ -243,6 +243,7 @@ auto verifier::check_trivial_cases() -> result_t
 
         if ( slv.query().is_sat() )
         {
+            _cex_initial_state = slv.get_model( _system->state_vars() );
             return std::vector< std::vector< literal > >{ slv.get_model( _system->input_vars() ) };
         }
     }
@@ -285,6 +286,8 @@ auto verifier::check_trivial_cases() -> result_t
 
             assert( is_input_cube( left_inputs ) );
             assert( is_input_cube( right_inputs ) );
+
+            _cex_initial_state = slv.get_model( _system->state_vars() );
 
             return std::vector
             {
@@ -1477,6 +1480,8 @@ std::vector< std::vector< literal > > verifier::build_counterexample( cex_handle
     };
 
     const auto& entry = _cexes.get( root );
+
+    _cex_initial_state = entry.s_state_vars.literals();
 
     assert( entry.path );
     visit( entry.path.get() );

@@ -19,7 +19,8 @@ namespace
 constexpr const char* help_content =
     "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] [--no-slice] [--slice-min=<clauses>] [--signals] <input.aig>";
 
-std::string format_witness( const transition_system& sys, const verifier::result_t& counterexample )
+std::string format_witness( const transition_system& sys, const verifier::result_t& counterexample,
+                            const std::vector< literal >& initial_state )
 {
     auto row = []< typename T >( const std::vector< T >& literals )
     {
@@ -43,7 +44,30 @@ std::string format_witness( const transition_system& sys, const verifier::result
 
     auto witness = std::string( "1\nb0\n" );
 
-    witness += row( sys.initial_cube() );
+    // The initial state has a value for every latch: its reset value, or the
+    // value chosen in the counterexample for uninitialized latches (0 if the
+    // latch was removed from the system and its value thus does not matter).
+    auto initial = std::vector< bool >{};
+
+    for ( std::size_t i = 0; i < sys.latch_resets().size(); ++i )
+    {
+        if ( sys.latch_resets()[ i ].has_value() )
+        {
+            initial.push_back( *sys.latch_resets()[ i ] );
+            continue;
+        }
+
+        auto value = false;
+
+        if ( const auto var = sys.latch_vars()[ i ]; var.has_value() )
+            for ( const auto lit : initial_state )
+                if ( lit.var() == *var )
+                    value = lit.positive();
+
+        initial.push_back( value );
+    }
+
+    witness += row( sys.latch_resets().empty() ? sys.initial_cube() : initial );
 
     for ( const auto& in : *counterexample )
         witness += row( in );
@@ -199,7 +223,7 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
     logger::log_line_loud( "Finished" );
     logger::log_line_loud( "Printing the witness to stdout...\n" );
 
-    std::print( "{}", format_witness( *system, result ) );
+    std::print( "{}", format_witness( *system, result, engine.counterexample_initial_state() ) );
 
     return 0;
 }
