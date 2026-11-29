@@ -61,6 +61,31 @@ cone_slicer::cone_slicer( const cnf_formula& formula, std::function< int( variab
     }
 }
 
+void cone_slicer::set_constraints( const cnf_formula& constraints )
+{
+    _constraints.clear();
+    _constraint_vars.clear();
+
+    auto clause = std::vector< literal >{};
+
+    for ( const auto lit : constraints.literals() )
+    {
+        if ( lit == literal::separator )
+        {
+            _constraints.push_back( clause );
+            clause.clear();
+            continue;
+        }
+
+        clause.push_back( lit );
+        _constraint_vars.push_back( lit.var().id() );
+    }
+
+    std::ranges::sort( _constraint_vars );
+    _constraint_vars.erase( std::ranges::unique( _constraint_vars ).begin(), _constraint_vars.end() );
+    _cache.clear();
+}
+
 auto cone_slicer::get( std::span< const variable > roots ) -> slice*
 {
     auto key = std::vector< int >{};
@@ -90,7 +115,10 @@ auto cone_slicer::get( std::span< const variable > roots ) -> slice*
     auto clauses = std::vector< int >{};
     const auto limit = static_cast< std::size_t >( _max_ratio * static_cast< double >( _clause_begin.size() ) );
 
-    for ( const auto id : key )
+    auto seeds = key;
+    seeds.insert( seeds.end(), _constraint_vars.begin(), _constraint_vars.end() );
+
+    for ( const auto id : seeds )
     {
         if ( static_cast< std::size_t >( id ) < seen.size() && !seen[ id ] )
         {
@@ -153,8 +181,11 @@ auto cone_slicer::get( std::span< const variable > roots ) -> slice*
         for ( auto i = _clause_begin[ c ]; _literals[ i ] != literal::separator; ++i )
             result->vars.push_back( _literals[ i ].var().id() );
 
-    // Roots without any clause are still part of the slice.
+    // Roots without any clause, and the variables of the constraints, are
+    // still part of the slice.
     for ( const auto id : key )
+        result->vars.push_back( id );
+    for ( const auto id : _constraint_vars )
         result->vars.push_back( id );
 
     std::ranges::sort( result->vars );
@@ -169,6 +200,16 @@ auto cone_slicer::get( std::span< const variable > roots ) -> slice*
 
         for ( auto i = _clause_begin[ c ]; _literals[ i ] != literal::separator; ++i )
             clause.push_back( *result->to_local( _literals[ i ] ) );
+
+        formula.add_clause( clause );
+    }
+
+    for ( const auto& constraint : _constraints )
+    {
+        clause.clear();
+
+        for ( const auto lit : constraint )
+            clause.push_back( *result->to_local( lit ) );
 
         formula.add_clause( clause );
     }

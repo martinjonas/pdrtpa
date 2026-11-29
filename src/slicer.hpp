@@ -71,6 +71,11 @@ private:
     // means the cone was too large to be worth slicing.
     std::map< std::vector< int >, std::unique_ptr< slice > > _cache;
 
+    // Constraints that every slice includes (e.g. an invariant on the free
+    // and the defined variables), with their variables as additional roots.
+    std::vector< std::vector< literal > > _constraints;
+    std::vector< int > _constraint_vars;
+
 public:
     // Slices are only built when the cone contains at most max_ratio of all
     // clauses. At most max_cached slices are kept at once.
@@ -80,6 +85,14 @@ public:
     // Returns the slice for the cone of the given roots, or nullptr if the
     // cone is too large (and the full relation should be used instead).
     slice* get( std::span< const variable > roots );
+
+    // Replace the constraints, which then restrict the relation: the slice
+    // of roots R is the constraints with the cone of R and of the variables
+    // of the constraints. Every model of it extends to a model of the
+    // constrained relation (the relation is total, and the constraints only
+    // mention variables of the slice), so slicing stays exact. Clears the
+    // cached slices.
+    void set_constraints( const cnf_formula& constraints );
 
     [[nodiscard]] std::size_t num_clauses() const { return _clause_begin.size(); }
 

@@ -266,8 +266,9 @@ void verifier::initialize()
         _init_solver.assert_formula( _system->init() );
     }
 
-    // Slices are built once and would not see lemmas of the invariant.
-    if ( _options.slice && !_options.relative_induction && _options.structured_trans != nullptr &&
+    // Lemmas of the invariant become constraints of the slices (see
+    // add_invariant).
+    if ( _options.slice && _options.structured_trans != nullptr &&
          trans_clauses >= _options.slice_min_clauses )
     {
         constexpr std::size_t max_cached = 4096;
@@ -1970,6 +1971,25 @@ void verifier::add_invariant( std::span< const literal > clause )
         if ( u )
             for ( const auto range : u->states )
                 u->slv.assert_formula( on( range ) );
+
+    // The slices answer for the solvers of levels 0 and 1, which assume the
+    // invariant on X and X' (and on X° for two steps).
+    const auto invariant_on = [ & ]( std::initializer_list< variable_range > ranges )
+    {
+        auto f = cnf_formula{};
+
+        for ( const auto& lemma : _invariant )
+            for ( const auto range : ranges )
+                f.add_clause( shift_literals( _system->state_vars(), range, lemma ) );
+
+        return f;
+    };
+
+    if ( _edge_slicer )
+        _edge_slicer->set_constraints( invariant_on( { _system->state_vars(), _system->next_state_vars() } ) );
+    if ( _two_step_slicer )
+        _two_step_slicer->set_constraints(
+            invariant_on( { _system->state_vars(), _middle_state_vars, _system->next_state_vars() } ) );
 }
 
 // Lemma families that are instantiated at every level k: for every word, the
