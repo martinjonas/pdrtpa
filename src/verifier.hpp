@@ -13,6 +13,7 @@
 #include <memory>
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <set>
 #include <chrono>
 
@@ -168,6 +169,14 @@ struct verifier_options
     // exact middle points, which twice the bound avoids. A refuted candidate
     // is blocked at level k, which excludes it from TF[ k - 1 ] as well.
     bool root_slack = false;
+
+    // Lift the sources of solved obligations by ternary simulation of their
+    // paths (of at most ternary_max_steps steps): every state of the lifted
+    // cube reaches the target along the same inputs, so the reachability
+    // cache answers obligations from all of them.
+    bool ternary_lift = false;
+    int ternary_max_steps = 64;
+    double ternary_budget = 2e7; // Gate evaluations per lifting
     bool debug_families = false; // Log every family candidate
     std::size_t bmc_max_literals = 4'000'000;
 };
@@ -251,6 +260,36 @@ private:
 
     std::map< int, std::unique_ptr< unrolling > > _unrollings;
 
+    // State variables occurring in the error formula (its cone): the target
+    // of a counterexample candidate needs only their values.
+    std::unordered_set< int > _error_support;
+
+    // Facts of lifted sources (see ternary_lift): every state in source
+    // reaches a state in result (the values determined by ternary
+    // simulation) along inputs, in at most 2^level steps.
+    struct lifted_fact
+    {
+        cube source;
+        cube result;
+        int level;
+        std::shared_ptr< const witness_node > path;
+        std::vector< cube > inputs;
+    };
+
+    std::vector< lifted_fact > _lifted_facts;
+    std::vector< std::uint8_t > _sim_values; // By variable id: 0, 1, 2 = X
+    std::unordered_map< int, int > _gate_of;   // Gate index by output variable id
+
+    [[nodiscard]] std::vector< std::uint8_t > simulate( std::span< const literal > state,
+                                                        std::span< const cube > inputs );
+    [[nodiscard]] std::vector< literal > lift_source( std::span< const literal > s, std::span< const cube > inputs,
+                                                      const cube& t );
+    void record_lifted_fact( const proof_obligation& po );
+    [[nodiscard]] bool lookup_lifted_fact( const proof_obligation& po );
+
+    // The highest level i for which I /\ TF[ i ] /\ E was found unsatisfiable.
+    int _checked_level = 0;
+
     // Outcomes of family candidates (keyed by c, d and p) at lower levels.
     std::map< std::vector< literal >, bool > _family_outcomes;
 
@@ -324,6 +363,9 @@ private:
     {
         long cache_hits = 0;
         long cache_facts = 0;
+        long lifted_facts = 0;
+        long lifted_hits = 0;
+        long lifted_literals = 0; // Literals of sources removed by lifting
         long sliced_queries = 0;
         long full_queries = 0;
         long partial_edge_misses = 0;

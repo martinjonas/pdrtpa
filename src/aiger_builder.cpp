@@ -891,6 +891,49 @@ void simulate_word_pairs( const context& ctx, std::vector< word >& words )
 
 }
 
+// The gates of the cone of the error and the next-state functions of the
+// state variables, for simulation (see circuit).
+std::shared_ptr< const circuit > build_circuit( const context& ctx )
+{
+    const auto& info = ctx.preprocessed_aiger;
+    const auto& aig = *info.aig;
+    auto result = std::make_shared< circuit >();
+
+    const auto operand = [ & ]( aiger_literal lit ) -> circuit::operand
+    {
+        if ( lit == aiger_false || is_false( info, lit ) )
+            return { literal{ variable{ 1 } }, 0 };
+        if ( lit == aiger_true || is_true( info, lit ) )
+            return { literal{ variable{ 1 } }, 1 };
+        return { from_aiger_lit( ctx, lit ), -1 };
+    };
+
+    for ( auto i = 0u; i < aig.num_ands; ++i )
+    {
+        const auto& g = aig.ands[ i ];
+
+        if ( !influences_error( info, g.lhs ) )
+            continue;
+
+        result->gates.push_back( { from_aiger_lit( ctx, g.lhs ).var(), operand( g.rhs0 ), operand( g.rhs1 ) } );
+    }
+
+    result->next.resize( static_cast< std::size_t >( ctx.state_vars.size() ) );
+
+    for ( auto i = 0u; i < aig.num_latches; ++i )
+    {
+        const auto& latch = aig.latches[ i ];
+        const auto it = ctx.state_vars_table.find( latch.lit );
+
+        if ( it == ctx.state_vars_table.end() )
+            continue;
+
+        result->next[ static_cast< std::size_t >( ctx.state_vars.offset( it->second ) ) ] = operand( latch.next );
+    }
+
+    return result;
+}
+
 std::vector< word > build_words( const context& ctx )
 {
     const auto& aig = *ctx.preprocessed_aiger.aig;
@@ -1063,6 +1106,7 @@ transition_system build_from_context( const context& ctx )
         std::move( latch_resets ), std::move( latch_vars )
     };
     system.set_bit_pairs( simulate_bit_pairs( ctx ) );
+    system.set_circuit( build_circuit( ctx ) );
     return system;
 }
 

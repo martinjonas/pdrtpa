@@ -5,6 +5,7 @@
 #include <utility>
 #include <string>
 #include <optional>
+#include <memory>
 #include <cstdint>
 
 // A group of state variables forming a machine word (e.g. the bits of an
@@ -23,6 +24,30 @@ struct bit_pair
     bool negated;
     int delay;
     bool simulated = false; // The relation held non-trivially in simulation (see --filter-pairs)
+};
+
+// The circuit of the transition relation (the cone of the property): AND
+// gates in topological order and the next-state function of every state
+// variable, for simulation. An operand is a literal or a constant.
+struct circuit
+{
+    struct operand
+    {
+        literal lit{ variable{ 1 } };
+        int constant = -1; // 0 or 1 for constants, -1 for the literal
+    };
+
+    struct gate
+    {
+        variable out;
+        operand a;
+        operand b;
+    };
+
+    std::vector< gate > gates;
+    std::vector< operand > next; // By offset of the state variable
+
+    [[nodiscard]] bool empty() const { return next.empty(); }
 };
 
 struct word
@@ -88,6 +113,7 @@ class transition_system
     std::vector< std::optional< variable > > _latch_vars;
 
     std::vector< bit_pair > _bit_pairs;
+    std::shared_ptr< const circuit > _circuit;
 
 public:
     transition_system( variable_range input_vars, variable_range state_vars, variable_range next_state_vars,
@@ -118,6 +144,8 @@ public:
     [[nodiscard]] const std::vector< std::optional< variable > >& latch_vars() const { return _latch_vars; }
     [[nodiscard]] const std::vector< bit_pair >& bit_pairs() const { return _bit_pairs; }
     void set_bit_pairs( std::vector< bit_pair > pairs ) { _bit_pairs = std::move( pairs ); }
+    [[nodiscard]] const std::shared_ptr< const circuit >& get_circuit() const { return _circuit; }
+    void set_circuit( std::shared_ptr< const circuit > c ) { _circuit = std::move( c ); }
 
     // Returns the type of the variable and its position within the respective
     // variable range.
