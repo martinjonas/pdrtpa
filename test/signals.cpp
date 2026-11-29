@@ -270,3 +270,69 @@ TEST_CASE( "Pair signals agree with their definition" )
         }
     }
 }
+
+TEST_CASE( "Relational signals on partial cubes are sound and recover borrows" )
+{
+    auto store = variable_store{};
+    const auto a = store.make_range( 6 ); // Two words x (0..2) and y (3..5)
+
+    auto x = word{ "x", { a.nth( 2 ), a.nth( 1 ), a.nth( 0 ) } };
+    x.thresholds = { 5 };
+    const auto y = word{ "y", { a.nth( 5 ), a.nth( 4 ), a.nth( 3 ) } };
+    const auto sigs = relational_signals{ { x, y }, true };
+
+    // Cubes over the bits of x and y; known bits of x by mask (bits 0..2 for
+    // a, 3..5 for b), y is complete.
+    const auto make = [ & ]( int x_value, int y_value, int known )
+    {
+        auto cube = std::vector< literal >{};
+
+        for ( int i = 0; i < 3; ++i )
+            if ( ( known >> i ) & 1 )
+                cube.emplace_back( a.nth( i ), ( ( x_value >> i ) & 1 ) == 1 );
+        for ( int i = 0; i < 3; ++i )
+            cube.emplace_back( a.nth( 3 + i ), ( ( y_value >> i ) & 1 ) == 1 );
+
+        return cube;
+    };
+
+    const int ay = 2, by = 7;
+
+    for ( int known = 0; known < 64; ++known )
+    {
+        for ( int values = 0; values < 64; ++values )
+        {
+            const int ax = values & 7, bx = values >> 3;
+            const auto ca = make( ax, ay, known & 7 );
+            const auto cb = make( bx, by, known >> 3 );
+
+            for ( int k = 0; k < sigs.size(); ++k )
+            {
+                const auto value = sigs.evaluate( k, ca, cb );
+
+                if ( !value.has_value() )
+                    continue;
+
+                // Every completion of the unknown bits agrees.
+                for ( int completion = 0; completion < 64; ++completion )
+                {
+                    const int cx = ( ax & ( known & 7 ) ) | ( completion & 7 & ~known );
+                    const int dx = ( bx & ( known >> 3 ) ) | ( ( completion >> 3 ) & ~( known >> 3 ) & 7 );
+                    REQUIRE( sigs.evaluate( k, make( cx, ay, 7 ), make( dx, by, 7 ) ) == value );
+                }
+            }
+        }
+    }
+
+    // x = 0 in a, x' = 4 or 5 in b (least significant bit unknown): the
+    // borrow out of the unknown position is known (x has a 0 there), so the
+    // difference is known except its least significant bit.
+    const auto ca = make( 0, ay, 7 );
+    const auto cb = make( 4, by, 6 );
+
+    REQUIRE( sigs.evaluate( sigs.difference_index( 0, 0 ), ca, cb ) == true );
+    REQUIRE( sigs.evaluate( sigs.difference_index( 0, 1 ), ca, cb ) == false );
+    REQUIRE( !sigs.evaluate( sigs.difference_index( 0, 2 ), ca, cb ).has_value() );
+    REQUIRE( sigs.evaluate( sigs.at_least_b_index( 0 ), ca, cb ) == std::nullopt );
+    REQUIRE( sigs.evaluate( sigs.at_least_a_index( 0 ), ca, cb ) == false );
+}

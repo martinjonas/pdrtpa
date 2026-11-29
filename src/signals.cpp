@@ -313,23 +313,67 @@ cnf_formula relational_signals::define( variable_range range, const std::functio
     return f;
 }
 
+namespace
+{
+
+// Three-valued majority: known iff two known arguments agree.
+std::optional< bool > ternary_majority( std::optional< bool > x, std::optional< bool > y, std::optional< bool > z )
+{
+    const auto count = [ & ]( bool value )
+    {
+        return ( x == value ? 1 : 0 ) + ( y == value ? 1 : 0 ) + ( z == value ? 1 : 0 );
+    };
+
+    if ( count( true ) >= 2 )
+        return true;
+    if ( count( false ) >= 2 )
+        return false;
+    return {};
+}
+
+// The borrow out of a position of x - K, three-valued: for a bit k = 1 of K,
+// not x or the previous borrow; for k = 0, not x and the previous borrow.
+std::optional< bool > threshold_borrow( bool k, std::optional< bool > x, std::optional< bool > borrow )
+{
+    const auto not_x = x.has_value() ? std::optional< bool >{ !*x } : std::nullopt;
+
+    if ( k )
+    {
+        if ( not_x == true || borrow == true )
+            return true;
+        if ( not_x == false && borrow == false )
+            return false;
+        return {};
+    }
+
+    if ( not_x == false || borrow == false )
+        return false;
+    if ( not_x == true && borrow == true )
+        return true;
+    return {};
+}
+
+} // namespace
+
 std::vector< std::optional< bool > > relational_signals::differences( int word, std::span< const literal > a,
                                                                       std::span< const literal > b ) const
 {
     const auto n = width( word );
     auto result = std::vector< std::optional< bool > >( static_cast< std::size_t >( n ) );
-    auto borrow = false;
+    auto borrow = std::optional< bool >{ false };
 
+    // Three-valued: an unknown bit makes the borrow unknown, but it is known
+    // again at the first position where the known bits decide it (the
+    // borrow is the majority of x, not y and the previous borrow).
     for ( int i = n - 1; i >= 0; --i )
     {
         const auto x = value_in( a, _words[ word ].bits[ i ] );
         const auto y = value_in( b, _words[ word ].bits[ i ] );
 
-        if ( !x.has_value() || !y.has_value() )
-            break;
+        if ( x.has_value() && y.has_value() && borrow.has_value() )
+            result[ i ] = *x ^ *y ^ *borrow;
 
-        result[ i ] = *x ^ *y ^ borrow;
-        borrow = ( !*y && *x ) || ( !*y && borrow ) || ( *x && borrow );
+        borrow = ternary_majority( x, y.has_value() ? std::optional< bool >{ !*y } : std::nullopt, borrow );
     }
 
     return result;
@@ -340,18 +384,17 @@ std::vector< std::optional< bool > > relational_signals::offsets( int t, std::sp
     const auto w = _thresholds[ t ].word;
     const auto n = width( w );
     auto result = std::vector< std::optional< bool > >( static_cast< std::size_t >( n ) );
-    auto borrow = false;
+    auto borrow = std::optional< bool >{ false };
 
     for ( int i = n - 1; i >= 0; --i )
     {
         const auto x = value_in( b, _words[ w ].bits[ i ] );
-
-        if ( !x.has_value() )
-            break;
-
         const auto k = threshold_bit( t, i );
-        result[ i ] = *x ^ k ^ borrow;
-        borrow = k ? ( !*x || borrow ) : ( !*x && borrow );
+
+        if ( x.has_value() && borrow.has_value() )
+            result[ i ] = *x ^ k ^ *borrow;
+
+        borrow = threshold_borrow( k, x, borrow );
     }
 
     return result;
@@ -360,20 +403,15 @@ std::vector< std::optional< bool > > relational_signals::offsets( int t, std::sp
 std::optional< bool > relational_signals::at_least( int t, std::span< const literal > cube ) const
 {
     const auto w = _thresholds[ t ].word;
-    auto borrow = false;
+    auto borrow = std::optional< bool >{ false };
 
     for ( int i = width( w ) - 1; i >= 0; --i )
-    {
-        const auto x = value_in( cube, _words[ w ].bits[ i ] );
+        borrow = threshold_borrow( threshold_bit( t, i ), value_in( cube, _words[ w ].bits[ i ] ), borrow );
 
-        if ( !x.has_value() )
-            return {};
+    if ( !borrow.has_value() )
+        return {};
 
-        const auto k = threshold_bit( t, i );
-        borrow = k ? ( !*x || borrow ) : ( !*x && borrow );
-    }
-
-    return !borrow;
+    return !*borrow;
 }
 
 std::optional< bool > relational_signals::evaluate( int k, std::span< const literal > a,
