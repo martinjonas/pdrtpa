@@ -23,7 +23,6 @@ struct bit_pair
     variable y;
     bool negated;
     int delay;
-    bool simulated = false; // The relation held non-trivially in simulation (see --filter-pairs)
 };
 
 // The circuit of the transition relation (the cone of the property): AND
@@ -58,13 +57,6 @@ struct word
     // Constants K such that the design compares the word against K, i.e.
     // some gate computes ( w >= K ) or its negation (unsigned).
     std::vector< std::uint64_t > thresholds = {};
-
-    // Pairs whose relation held non-trivially in simulation from random
-    // states (see --filter-pairs): words v (of the same width, later in the
-    // list) with x' - x = v' - v != 0, and (threshold K, word v) with
-    // v' - v = x' - K != 0 when crossing K.
-    std::vector< int > simulated_cross = {};
-    std::vector< std::pair< std::uint64_t, int > > simulated_offsets = {};
 };
 
 enum class var_type

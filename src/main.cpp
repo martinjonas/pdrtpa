@@ -145,10 +145,6 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
                 options.lazy_pairs = true;
                 options.lazy_pairs_threshold = std::stoi( arg.substr( 13 ) );
             }
-            else if ( arg == "--filter-pairs" )
-            {
-                options.filter_pairs = true;
-            }
             else if ( arg == "--bit-pairs" )
             {
                 options.signals = true;

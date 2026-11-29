@@ -101,17 +101,8 @@ private:
 
 public:
     relational_signals() = default;
-    // Which signals of pairs of words to create (all if not given): cross
-    // signals of words (w, v), and offset signals of (word w, threshold K,
-    // other word v).
-    struct pair_filter
-    {
-        std::function< bool( int, int ) > cross;
-        std::function< bool( int, std::uint64_t, int ) > offset;
-    };
-
     explicit relational_signals( std::vector< word > words, bool with_differences = false,
-                                 std::vector< bit_pair > bit_pairs = {}, const pair_filter* filter = nullptr );
+                                 std::vector< bit_pair > bit_pairs = {} );
 
     [[nodiscard]] const std::vector< bit_pair >& bit_pairs() const { return _bit_pairs; }
 
