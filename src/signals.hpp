@@ -199,6 +199,12 @@ public:
     [[nodiscard]] std::string name( int k ) const;
 
     // All signal literals over the range determined by the pair of cubes.
+    // The bits a (non-pair) signal depends on, in both copies: for each word,
+    // the positions from the given one to the least significant (e.g. bit
+    // i of a difference depends on bits i.. of the word only, through the
+    // borrows, while a comparison or a prefix depends on the whole word).
+    [[nodiscard]] std::vector< std::pair< int, int > > dependencies( int k ) const;
+
     [[nodiscard]] std::vector< literal > evaluate_all( variable_range range, std::span< const literal > a,
                                                        std::span< const literal > b ) const;
 };

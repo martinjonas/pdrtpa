@@ -2573,6 +2573,14 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
     auto fixed_words = std::vector< int >{};
     auto fixed_vars = std::vector< variable >{};
 
+    // The arithmetic signal literals of the arrow, with the other cube and
+    // whether u is the second state of the pair. A state that agrees with u
+    // on the bits one of them depends on, and which u falsifies, avoids the
+    // arrow, so the lifted cube needs only these bits (not whole words).
+    auto arithmetic = std::vector< literal >{};
+    auto arithmetic_other = std::span< const literal >{};
+    auto u_is_second = false;
+
     // Translate signal literals to conditions on u such that the signals
     // hold for u and *every* state of the other cube (which might be
     // partial). Returns false if no u satisfies them (the arrow then
@@ -2602,6 +2610,9 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
 
             if ( sig.type != relational_signals::kind::equality && sig.type != relational_signals::kind::prefix )
             {
+                arithmetic.push_back( lit );
+                arithmetic_other = other;
+
                 for ( const auto w : { sig.word, sig.other_word } )
                     if ( w >= 0 && std::ranges::find( fixed_words, w ) == fixed_words.end() )
                         fixed_words.push_back( w );
@@ -2681,6 +2692,34 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
             }
         }
 
+        // An arithmetic signal that does not hold between u and every state of
+        // the other cube (false, or undetermined if the other cube is
+        // partial): the arrow then excludes no state that agrees with u on
+        // the bits the signal depends on, so the lifted cube keeps these.
+        for ( const auto lit : arithmetic )
+        {
+            const auto k = _sig_xx.offset( lit.var() );
+            const auto value = u_is_second ? _signals.evaluate( k, arithmetic_other, u )
+                                           : _signals.evaluate( k, u, arithmetic_other );
+
+            if ( value == lit.positive() )
+                continue;
+
+            for ( const auto [ w, from ] : _signals.dependencies( k ) )
+            {
+                const auto& bits = _signals.words()[ w ].bits;
+
+                for ( auto i = static_cast< std::size_t >( from ); i < bits.size(); ++i )
+                    if ( const auto v = value_of( u, bits[ i ] ); v.has_value() )
+                        insert_sorted( lifted, literal{ bits[ i ], *v } );
+            }
+
+            for ( const auto var : fixed_vars )
+                if ( const auto v = value_of( u, var ); v.has_value() )
+                    insert_sorted( lifted, literal{ var, *v } );
+            return;
+        }
+
         if ( !fixed_words.empty() || !fixed_vars.empty() )
         {
             for ( const auto w : fixed_words )
@@ -2707,6 +2746,8 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
                 disjunctions.clear();
                 fixed_words.clear();
                 fixed_vars.clear();
+                arithmetic.clear();
+                u_is_second = true;
 
                 if ( add_signal_conditions( a.p.literals(), s.literals() ) )
                     avoid();
@@ -2718,6 +2759,8 @@ std::vector< literal > verifier::lift_middle_point( std::span< const literal > u
                 disjunctions.clear();
                 fixed_words.clear();
                 fixed_vars.clear();
+                arithmetic.clear();
+                u_is_second = false;
 
                 if ( add_signal_conditions( a.p.literals(), t.literals() ) )
                     avoid();

@@ -528,6 +528,38 @@ std::optional< bool > relational_signals::evaluate( int k, std::span< const lite
     return {};
 }
 
+std::vector< std::pair< int, int > > relational_signals::dependencies( int k ) const
+{
+    const auto& sig = _signals[ k ];
+
+    switch ( sig.type )
+    {
+        case kind::equality:
+        case kind::difference:
+        case kind::borrow:
+        case kind::borrow_a:
+        case kind::borrow_b:
+        case kind::offset:
+            return { { sig.word, sig.position } };
+        case kind::prefix:
+        case kind::at_least_a:
+        case kind::at_least_b:
+            return { { sig.word, 0 } };
+        case kind::cross_equality:
+        case kind::offset_equality:
+            return { { sig.word, sig.position }, { sig.other_word, sig.position } };
+        case kind::cross_prefix:
+        case kind::offset_prefix:
+            return { { sig.word, 0 }, { sig.other_word, 0 } };
+        case kind::pair_a:
+        case kind::pair_b:
+        case kind::pair_ab:
+            return {};
+    }
+
+    return {};
+}
+
 std::string relational_signals::name( int k ) const
 {
     const auto& sig = _signals[ k ];
