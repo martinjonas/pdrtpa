@@ -150,11 +150,6 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
                 options.signals = true;
                 options.bit_pairs = true;
             }
-            else if ( arg == "--bit-signals" )
-            {
-                options.signals = true;
-                options.bit_signals = true;
-            }
             else if ( arg == "--diff-signals" )
             {
                 options.signals = true;

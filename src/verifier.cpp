@@ -180,19 +180,6 @@ void verifier::initialize()
 
     auto words = _system->words();
 
-    if ( _options.signals && _options.bit_signals )
-    {
-        auto in_word = std::unordered_set< int >{};
-
-        for ( const auto& w : words )
-            for ( const auto bit : w.bits )
-                in_word.insert( bit.id() );
-
-        for ( const auto var : _system->state_vars() )
-            if ( !in_word.contains( var.id() ) )
-                words.push_back( word{ std::format( "v{}", var.id() ), { var } } );
-    }
-
     if ( _options.signals && ( !words.empty() || ( _options.bit_pairs && !_system->bit_pairs().empty() ) ) )
     {
         _signals = relational_signals{ words, _options.difference_signals,
