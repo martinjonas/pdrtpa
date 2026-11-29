@@ -249,26 +249,6 @@ void verifier::initialize()
     const auto trans_clauses = static_cast< std::size_t >(
         std::ranges::count( _system->trans().literals(), literal::separator ) );
 
-    if ( _options.ternary_lift && _system->get_circuit() && !_system->get_circuit()->empty() )
-    {
-        const auto& c = *_system->get_circuit();
-        auto max_id = 0;
-
-        for ( const auto& g : c.gates )
-            max_id = std::max( max_id, g.out.id() );
-        for ( const auto var : _system->state_vars() )
-            max_id = std::max( max_id, var.id() );
-        for ( const auto var : _system->input_vars() )
-            max_id = std::max( max_id, var.id() );
-
-        _sim_values.assign( static_cast< std::size_t >( max_id ) + 1, 2 );
-
-        for ( int i = 0; i < static_cast< int >( c.gates.size() ); ++i )
-            _gate_of.emplace( c.gates[ static_cast< std::size_t >( i ) ].out.id(), i );
-    }
-    else
-        _options.ternary_lift = false;
-
     if ( _options.relative_induction )
     {
         _ind_solver.assert_formula( _system->trans() );
@@ -583,7 +563,7 @@ bool verifier::lookup_reachability( const proof_obligation& po )
     const auto it = _reach_cache.find( get_s( po ).literals() );
 
     if ( it == _reach_cache.end() )
-        return _options.ternary_lift && lookup_lifted_fact( po );
+        return false;
 
     const auto& t = get_t( po );
     const auto found = std::ranges::find_if( it->second, [ & ]( const reach_fact& fact )
@@ -592,7 +572,7 @@ bool verifier::lookup_reachability( const proof_obligation& po )
     } );
 
     if ( found == it->second.end() )
-        return _options.ternary_lift && lookup_lifted_fact( po );
+        return false;
 
     ++_stats.cache_hits;
 
@@ -632,203 +612,6 @@ void verifier::record_reachability( const proof_obligation& po )
     ++_stats.cache_facts;
     facts.push_back( { *entry.reached, po.level(), entry.path } );
 
-    if ( _options.ternary_lift )
-        record_lifted_fact( po );
-}
-
-// Simulate the circuit for the inputs, one step each, from the (partial)
-// state (unknown values are X). Returns the values of the state variables
-// at the end, by offset (0, 1, 2 = X).
-std::vector< std::uint8_t > verifier::simulate( std::span< const literal > state, std::span< const cube > inputs )
-{
-    const auto& c = *_system->get_circuit();
-    const auto n = static_cast< std::size_t >( _system->state_vars().size() );
-    auto current = std::vector< std::uint8_t >( n, 2 );
-
-    for ( const auto lit : state )
-        current[ static_cast< std::size_t >( _system->state_vars().offset( lit.var() ) ) ] = lit.positive() ? 1 : 0;
-
-    const auto value = [ & ]( const circuit::operand& o ) -> std::uint8_t
-    {
-        if ( o.constant >= 0 )
-            return static_cast< std::uint8_t >( o.constant );
-
-        const auto v = _sim_values[ static_cast< std::size_t >( o.lit.var().id() ) ];
-        return v == 2 ? 2 : static_cast< std::uint8_t >( o.lit.positive() ? v : 1 - v );
-    };
-
-    for ( const auto& in : inputs )
-    {
-        for ( const auto var : _system->input_vars() )
-            _sim_values[ static_cast< std::size_t >( var.id() ) ] = 2;
-        for ( const auto lit : in.literals() )
-            _sim_values[ static_cast< std::size_t >( lit.var().id() ) ] = lit.positive() ? 1 : 0;
-        for ( std::size_t i = 0; i < n; ++i )
-            _sim_values[ static_cast< std::size_t >( _system->state_vars().nth( static_cast< int >( i ) ).id() ) ] = current[ i ];
-
-        for ( const auto& g : c.gates )
-        {
-            const auto a = value( g.a );
-            const auto b = value( g.b );
-            _sim_values[ static_cast< std::size_t >( g.out.id() ) ] = a == 0 || b == 0 ? 0 : a == 1 && b == 1 ? 1 : 2;
-        }
-
-        for ( std::size_t i = 0; i < n; ++i )
-            current[ i ] = value( c.next[ i ] );
-    }
-
-    return current;
-}
-
-// A subcube of the concrete state s whose states all reach the cube t along
-// the inputs: literals outside the structural cone of t (over the steps) are
-// dropped at once, then single literals as far as ternary simulation keeps t
-// determined (within the budget).
-std::vector< literal > verifier::lift_source( std::span< const literal > s, std::span< const cube > inputs,
-                                              const cube& t )
-{
-    const auto& c = *_system->get_circuit();
-    const auto offset = [ & ]( variable v ){ return _system->state_vars().offset( v ); };
-
-    // Cone: state variables needed at each step, backwards from t.
-    auto needed = std::unordered_set< int >{};
-    for ( const auto lit : t.literals() )
-        needed.insert( offset( lit.var() ) );
-
-    for ( std::size_t step = 0; step < inputs.size(); ++step )
-    {
-        auto previous = std::unordered_set< int >{};
-        auto visited = std::unordered_set< int >{};
-        auto stack = std::vector< circuit::operand >{};
-
-        for ( const auto i : needed )
-            stack.push_back( c.next[ static_cast< std::size_t >( i ) ] );
-
-        while ( !stack.empty() )
-        {
-            const auto o = stack.back();
-            stack.pop_back();
-
-            if ( o.constant >= 0 || !visited.insert( o.lit.var().id() ).second )
-                continue;
-
-            if ( _system->state_vars().contains( o.lit.var() ) )
-                previous.insert( offset( o.lit.var() ) );
-            else if ( const auto it = _gate_of.find( o.lit.var().id() ); it != _gate_of.end() )
-            {
-                stack.push_back( c.gates[ static_cast< std::size_t >( it->second ) ].a );
-                stack.push_back( c.gates[ static_cast< std::size_t >( it->second ) ].b );
-            }
-        }
-
-        needed = std::move( previous );
-    }
-
-    auto lifted = std::vector< literal >{};
-    std::ranges::copy_if( s, std::back_inserter( lifted ), [ & ]( literal l ){ return needed.contains( offset( l.var() ) ); } );
-
-    const auto reaches = [ & ]( std::span< const literal > source )
-    {
-        const auto end = simulate( source, inputs );
-
-        return std::ranges::all_of( t.literals(), [ & ]( literal l )
-        {
-            return end[ static_cast< std::size_t >( offset( l.var() ) ) ] == ( l.positive() ? 1 : 0 );
-        } );
-    };
-
-    // The cone is exact, but check (and keep s) in case of a mismatch.
-    if ( !reaches( lifted ) )
-        return { s.begin(), s.end() };
-
-    const auto cost = static_cast< double >( inputs.size() ) * static_cast< double >( c.gates.size() + 1 );
-
-    for ( std::size_t i = 0, attempts = 0; i < lifted.size() && static_cast< double >( ++attempts ) * cost <= _options.ternary_budget; )
-    {
-        auto smaller = lifted;
-        smaller.erase( smaller.begin() + static_cast< std::ptrdiff_t >( i ) );
-
-        if ( reaches( smaller ) )
-            lifted = std::move( smaller );
-        else
-            ++i;
-    }
-
-    return lifted;
-}
-
-void verifier::record_lifted_fact( const proof_obligation& po )
-{
-    const auto& entry = _cexes.get( po.handle() );
-    auto inputs = std::vector< cube >{};
-
-    std::function< void( const witness_node* ) > visit = [ & ]( const witness_node* node )
-    {
-        if ( node == nullptr || static_cast< int >( inputs.size() ) > _options.ternary_max_steps )
-            return;
-
-        visit( node->left.get() );
-        visit( node->right.get() );
-
-        if ( node->inputs.has_value() )
-            inputs.push_back( *node->inputs );
-    };
-
-    visit( entry.path.get() );
-
-    if ( inputs.empty() || static_cast< int >( inputs.size() ) > _options.ternary_max_steps )
-        return;
-
-    const auto& s = entry.s_state_vars.literals();
-    auto source = lift_source( s, inputs, get_t( po ) );
-
-    // The values determined from the whole lifted cube.
-    const auto end = simulate( source, inputs );
-    auto result = std::vector< literal >{};
-
-    for ( int i = 0; i < _system->state_vars().size(); ++i )
-        if ( end[ static_cast< std::size_t >( i ) ] != 2 )
-            result.emplace_back( _system->state_vars().nth( i ), end[ static_cast< std::size_t >( i ) ] == 1 );
-
-    _stats.lifted_literals += static_cast< long >( s.size() - source.size() );
-    ++_stats.lifted_facts;
-    _lifted_facts.push_back( { cube{ std::move( source ), is_sorted }, cube{ std::move( result ), is_sorted }, po.level(),
-                               entry.path, std::move( inputs ) } );
-}
-
-// Answer the obligation by a lifted fact whose source contains s and whose
-// result lies in t; the state reached is simulated.
-bool verifier::lookup_lifted_fact( const proof_obligation& po )
-{
-    const auto& s = get_s( po );
-    const auto& t = get_t( po );
-
-    for ( const auto& fact : _lifted_facts )
-    {
-        if ( fact.level > po.level() || !fact.source.subsumes( s ) || !t.subsumes( fact.result ) )
-            continue;
-
-        const auto end = simulate( s.literals(), fact.inputs );
-        auto reached = std::vector< literal >{};
-
-        for ( int i = 0; i < _system->state_vars().size(); ++i )
-        {
-            if ( end[ static_cast< std::size_t >( i ) ] == 2 )
-                return false; // s is not a complete state (should not happen)
-
-            reached.emplace_back( _system->state_vars().nth( i ), end[ static_cast< std::size_t >( i ) ] == 1 );
-        }
-
-        ++_stats.lifted_hits;
-
-        auto& entry = _cexes.get( po.handle() );
-        entry.reached = cube{ std::move( reached ), is_sorted };
-        entry.path = fact.path;
-
-        return true;
-    }
-
-    return false;
 }
 
 bool verifier::solve_obligation_impl( const proof_obligation& po )
@@ -3339,9 +3122,6 @@ void verifier::log_stats() const
                            _stats.bmc_first_time, _stats.bmc_generalization_queries, _stats.seed_time, _stats.propagate_time );
     if ( !_pair_groups.empty() )
         logger::log_line_loud( "Lazy pairs: {} of {} learned", _stats.pairs_activated, _pair_groups.size() );
-    if ( _options.ternary_lift )
-        logger::log_line_loud( "Ternary lifting: {} facts ({} literals removed), {} hits", _stats.lifted_facts,
-                               _stats.lifted_literals, _stats.lifted_hits );
     logger::log_line_loud( "Family arrows: {} ({} transferred), invariant: {} lemmas of {} tries", _stats.family_arrows,
                            _stats.family_transfers, _stats.invariant_lemmas, _stats.invariant_tries );
     logger::log_line_loud( "Completion splits: {}", _stats.completion_splits );

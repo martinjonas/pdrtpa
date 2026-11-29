@@ -72,6 +72,5 @@ transition_system simplify( const transition_system& system )
         system.aux_vars(), system.initial_cube(), simplify_init( system ), simplify_trans( system ),
         simplify_error( system ), system.words(), system.latch_resets(), system.latch_vars() };
     simplified.set_bit_pairs( system.bit_pairs() );
-    simplified.set_circuit( system.get_circuit() );
     return simplified;
 }

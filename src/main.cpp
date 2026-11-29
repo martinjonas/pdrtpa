@@ -174,10 +174,6 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             {
                 options.debug_families = true;
             }
-            else if ( arg == "--ternary-lift" )
-            {
-                options.ternary_lift = true;
-            }
             else if ( arg == "--root-slack" )
             {
                 options.root_slack = true;
