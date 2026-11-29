@@ -190,6 +190,10 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             {
                 options.relative_induction = true;
             }
+            else if ( arg == "--partial-target" )
+            {
+                options.partial_target = true;
+            }
             else if ( arg.starts_with( "--init-steps=" ) )
             {
                 options.init_steps = std::stoi( arg.substr( 13 ) );

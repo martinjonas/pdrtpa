@@ -156,6 +156,16 @@ void verifier::initialize()
         if ( lit != literal::separator && _system->state_vars().contains( lit.var() ) )
             _error_support.insert( lit.var().id() );
 
+    // A word is kept whole in the cone if any of its bits is in it. The
+    // relational signals compare words of the two ends of an obligation by
+    // subtraction, and an unknown low bit (e.g. the least significant bit
+    // of x for the property x >= 758) leaves the borrow, and thus every
+    // difference bit above it, undetermined.
+    for ( const auto& w : _system->words() )
+        if ( !_options.partial_target && std::ranges::any_of( w.bits, [ & ]( variable v ){ return _error_support.contains( v.id() ); } ) )
+            for ( const auto v : w.bits )
+                _error_support.insert( v.id() );
+
     logger::log_line_loud( "Error cone: {} of {} state variables", _error_support.size(), _system->state_vars().size() );
 
     _one_step_solver.assert_formula( _system->trans() );

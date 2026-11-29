@@ -164,6 +164,12 @@ struct verifier_options
     // out to be unreachable (see learn_invariant).
     bool relative_induction = false;
 
+    // Keep words partially in the target of counterexample candidates (the
+    // error cone may contain only some bits of a word) instead of the whole
+    // word; signals then handle the partial words (three-valued evaluation,
+    // completion splits).
+    bool partial_target = false;
+
     // Find counterexample candidates with TF[ k - 1 ] but solve them with
     // 2^k steps (k = depth): paths close to the bound of a level need nearly
     // exact middle points, which twice the bound avoids. A refuted candidate
