@@ -255,7 +255,32 @@ void verifier::initialize()
 
         // Gates are numbered so that their inputs come first (the Aiger
         // builder follows the order of the reencoded Aiger file).
-        const auto& trans = *_options.structured_trans;
+        // The unit clauses of the invariant constraints are left out of the
+        // relation and become constraints of every slice instead.
+        const auto& constraints = _system->constraints();
+        auto trans = cnf_formula{};
+        auto clause = std::vector< literal >{};
+
+        for ( const auto lit : _options.structured_trans->literals() )
+        {
+            if ( lit != literal::separator )
+            {
+                clause.push_back( lit );
+                continue;
+            }
+
+            if ( clause.size() != 1 || std::ranges::find( constraints, clause.front() ) == constraints.end() )
+                trans.add_clause( clause );
+
+            clause.clear();
+        }
+
+        for ( const auto lit : constraints )
+        {
+            _edge_slice_constraints.add_clause( lit );
+            _two_step_slice_constraints.add_clause( make_left_trans( lit ) );
+            _two_step_slice_constraints.add_clause( make_right_trans( lit ) );
+        }
 
         auto edge = trans;
         edge.append( signal_defs );
@@ -297,6 +322,9 @@ void verifier::initialize()
                 default: return 0;
             }
         }, _options.slice_max_ratio, max_cached );
+
+        _edge_slicer->set_constraints( _edge_slice_constraints );
+        _two_step_slicer->set_constraints( _two_step_slice_constraints );
     }
 }
 
@@ -1571,9 +1599,9 @@ void verifier::add_invariant( std::span< const literal > clause )
 
     // The slices answer for the solvers of levels 0 and 1, which assume the
     // invariant on X and X' (and on X° for two steps).
-    const auto invariant_on = [ & ]( std::initializer_list< variable_range > ranges )
+    const auto invariant_on = [ & ]( const cnf_formula& constraints, std::initializer_list< variable_range > ranges )
     {
-        auto f = cnf_formula{};
+        auto f = constraints;
 
         for ( const auto& lemma : _invariant )
             for ( const auto range : ranges )
@@ -1583,10 +1611,12 @@ void verifier::add_invariant( std::span< const literal > clause )
     };
 
     if ( _edge_slicer )
-        _edge_slicer->set_constraints( invariant_on( { _system->state_vars(), _system->next_state_vars() } ) );
+        _edge_slicer->set_constraints(
+            invariant_on( _edge_slice_constraints, { _system->state_vars(), _system->next_state_vars() } ) );
     if ( _two_step_slicer )
         _two_step_slicer->set_constraints(
-            invariant_on( { _system->state_vars(), _middle_state_vars, _system->next_state_vars() } ) );
+            invariant_on( _two_step_slice_constraints,
+                          { _system->state_vars(), _middle_state_vars, _system->next_state_vars() } ) );
 }
 
 // Lemma families that are instantiated at every level k: for every word, the

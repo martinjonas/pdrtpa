@@ -625,3 +625,74 @@ TEST_CASE( "Simple safe HWMCC benchmark" )
 
     REQUIRE( !cex.has_value() );
 }
+
+namespace
+{
+
+// Systems with invariant constraints (Aiger 1.9): a trace counts only if the
+// constraints hold in all of its time frames, including the bad one.
+struct constrained_case
+{
+    const char* name;
+    const char* aag;
+    bool unsafe;
+};
+
+constexpr auto latch_input_xor = // The counter of the cases below, without its header and outputs.
+    "8 4 3\n10 5 2\n12 9 11\n14 4 2\n16 6 15\n18 7 14\n20 17 19\n22 4 6\n";
+
+}
+
+TEST_CASE( "Invariant constraints restrict traces" )
+{
+    // l' = i, bad: l, constraint: !i (in every frame), so l stays 0.
+    const auto input_constraint = "aag 2 1 1 0 0 1 1\n2\n4 2\n4\n3\n";
+    // bad: i, constraint: !i (in the bad frame as well).
+    const auto bad_frame_constraint = "aag 1 1 0 0 0 1 1\n2\n2\n3\n";
+    // l' = i, bad: l, constraint: !l (violated in the frame where l = 1).
+    const auto latch_constraint = "aag 2 1 1 0 0 1 1\n2\n4 2\n4\n5\n";
+    // A two-bit counter (a, b) counting when i = 1, bad: a /\ b.
+    const auto counter_forced = std::string{ "aag 11 1 2 0 8 1 1\n2\n4 13\n6 21\n22\n2\n" } + latch_input_xor;
+    // The counter must pass the state 2 (b /\ !a), which the constraint forbids.
+    const auto counter_blocked = std::string{ "aag 12 1 2 0 9 1 1\n2\n4 13\n6 21\n22\n25\n" } + latch_input_xor + "24 6 5\n";
+
+    const auto cases = std::vector< constrained_case >{
+        { "input", input_constraint, false },
+        { "bad frame", bad_frame_constraint, false },
+        { "latch", latch_constraint, false },
+        { "forced counter", counter_forced.c_str(), true },
+        { "blocked counter", counter_blocked.c_str(), false },
+    };
+
+    for ( const auto& c : cases )
+    {
+        for ( const auto signals : { false, true } )
+        {
+            INFO( c.name << ( signals ? " with signals and relative induction" : "" ) );
+
+            auto store = variable_store{};
+            const auto system = system_from_aiger( store, c.aag );
+
+            auto options = verifier_options{};
+            options.signals = signals;
+            options.relative_induction = signals;
+
+            auto checker = verifier{ store, system, seed, options };
+            const auto cex = checker.run();
+
+            REQUIRE( cex.has_value() == c.unsafe );
+
+            if ( c.unsafe )
+            {
+                // Three steps to a /\ b, with i = 1 (the constraint) in all
+                // four frames.
+                REQUIRE( cex->size() == 4 );
+
+                const auto i = literal{ system.input_vars().nth( 0 ) };
+
+                for ( const auto& frame : *cex )
+                    REQUIRE( std::ranges::find( frame, i ) != frame.end() );
+            }
+        }
+    }
+}

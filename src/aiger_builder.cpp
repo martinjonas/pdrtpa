@@ -90,10 +90,22 @@ void determine_coi( aiger_info& info )
 {
     const auto error_literal = get_error_literal( info );
 
-    if ( is_decided( info, error_literal ) )
+    if ( is_false( info, error_literal ) )
         return;
 
-    auto required = std::unordered_set< aiger_literal >{ error_literal };
+    // Invariant constraints restrict every step of a trace, so their cones
+    // influence the error as well.
+    auto required = std::unordered_set< aiger_literal >{};
+
+    if ( !is_decided( info, error_literal ) )
+        required.insert( error_literal );
+
+    for ( auto i = 0u; i < info.aig->num_constraints; ++i )
+        if ( const auto lit = info.aig->constraints[ i ].lit; !is_decided( info, lit ) )
+            required.insert( lit );
+
+    if ( required.empty() )
+        return;
     auto changed = true;
 
     while ( changed )
@@ -229,6 +241,29 @@ cnf_formula clausify_subgraph( const context& ctx, std::unordered_set< aiger_lit
     return result;
 }
 
+// The literals of the invariant constraints that are not constant (a
+// constraint that is constantly false makes the error unreachable, see
+// build_error).
+std::vector< aiger_literal > undecided_constraints( const aiger_info& aiger )
+{
+    auto result = std::vector< aiger_literal >{};
+
+    for ( auto i = 0u; i < aiger.aig->num_constraints; ++i )
+        if ( const auto lit = aiger.aig->constraints[ i ].lit; !is_decided( aiger, lit ) )
+            result.push_back( lit );
+
+    return result;
+}
+
+bool some_constraint_false( const aiger_info& aiger )
+{
+    for ( auto i = 0u; i < aiger.aig->num_constraints; ++i )
+        if ( is_false( aiger, aiger.aig->constraints[ i ].lit ) )
+            return true;
+
+    return false;
+}
+
 cnf_formula build_init( const context& ctx )
 {
     const auto &aiger = ctx.preprocessed_aiger;
@@ -270,7 +305,16 @@ cnf_formula build_trans( const context& ctx )
             roots.insert( next_aig_literal );
     }
 
+    for ( const auto lit : undecided_constraints( aiger ) )
+        roots.insert( lit );
+
     auto trans = clausify_subgraph( ctx, std::move( roots ) );
+
+    // A step is valid only if the invariant constraints hold in it (Aiger
+    // 1.9: in every time frame of a trace, which may depend on the inputs).
+    // The relation is then not total; see transition_system::constraints.
+    for ( const auto lit : undecided_constraints( aiger ) )
+        trans.add_clause( from_aiger_lit( ctx, lit ) );
 
     for ( auto i = 0u; i < aiger.aig->num_latches; ++i )
     {
@@ -736,15 +780,28 @@ cnf_formula build_error( const context& ctx )
     const auto& aiger = ctx.preprocessed_aiger;
     const auto error_literal = get_error_literal( aiger );
 
-    if ( is_true( aiger, error_literal ) )
-        return cnf_formula::constant( true );
-    if ( is_false( aiger, error_literal ) )
+    // An error happens when the error literal is true in a time frame in
+    // which the invariant constraints hold.
+    if ( is_false( aiger, error_literal ) || some_constraint_false( aiger ) )
         return cnf_formula::constant( false );
 
-    auto error = clausify_subgraph( ctx, { error_literal } );
+    const auto constraints = undecided_constraints( aiger );
 
-    // An error happens when the error literal is true.
-    error.add_clause( from_aiger_lit( ctx, error_literal ) );
+    if ( is_true( aiger, error_literal ) && constraints.empty() )
+        return cnf_formula::constant( true );
+
+    auto required = std::unordered_set< aiger_literal >( constraints.begin(), constraints.end() );
+
+    if ( !is_true( aiger, error_literal ) )
+        required.insert( error_literal );
+
+    auto error = clausify_subgraph( ctx, required );
+
+    if ( !is_true( aiger, error_literal ) )
+        error.add_clause( from_aiger_lit( ctx, error_literal ) );
+
+    for ( const auto lit : constraints )
+        error.add_clause( from_aiger_lit( ctx, lit ) );
 
     return error;
 }
@@ -759,9 +816,8 @@ std::expected< aiger_info, std::string > make_aiger_info( aiger& aig )
                                              " (aiger 1.9). The input contains {} outputs and {} bad specifications.",
                                              aig.num_outputs, aig.num_bad ));
 
-    if ( aig.num_fairness > 0 || aig.num_justice > 0 || aig.num_constraints > 0 )
-        return std::unexpected( "Aiger justice constraints, fairness properties and invariant"
-                                " constraints are not supported." );
+    if ( aig.num_fairness > 0 || aig.num_justice > 0 )
+        return std::unexpected( "Aiger justice and fairness properties are not supported." );
 
     // The function clausify_subgraph depends on ordering of ANDs where each
     // line refers only to literals from previous lines. This, among other
@@ -844,6 +900,13 @@ transition_system build_from_context( const context& ctx )
         std::move( latch_resets ), std::move( latch_vars )
     };
     system.set_bit_pairs( simulate_bit_pairs( ctx ) );
+
+    auto constraints = std::vector< literal >{};
+
+    for ( const auto lit : undecided_constraints( ctx.preprocessed_aiger ) )
+        constraints.push_back( from_aiger_lit( ctx, lit ) );
+
+    system.set_constraints( std::move( constraints ) );
     return system;
 }
 

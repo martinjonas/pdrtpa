@@ -82,6 +82,12 @@ class transition_system
 
     std::vector< bit_pair > _bit_pairs;
 
+    // The literals of the invariant constraints (over input, state and
+    // auxiliary variables): trans contains a unit clause for each, so the
+    // relation is not total (steps violating a constraint do not exist), and
+    // error requires them too. Kept so that slicing can treat them apart.
+    std::vector< literal > _constraints;
+
 public:
     transition_system( variable_range input_vars, variable_range state_vars, variable_range next_state_vars,
                        variable_range aux_vars, std::vector< bool > init_cube, cnf_formula init,
@@ -111,6 +117,8 @@ public:
     [[nodiscard]] const std::vector< std::optional< variable > >& latch_vars() const { return _latch_vars; }
     [[nodiscard]] const std::vector< bit_pair >& bit_pairs() const { return _bit_pairs; }
     void set_bit_pairs( std::vector< bit_pair > pairs ) { _bit_pairs = std::move( pairs ); }
+    [[nodiscard]] const std::vector< literal >& constraints() const { return _constraints; }
+    void set_constraints( std::vector< literal > constraints ) { _constraints = std::move( constraints ); }
 
     // Returns the type of the variable and its position within the respective
     // variable range.

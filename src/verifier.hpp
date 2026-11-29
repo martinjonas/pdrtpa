@@ -358,6 +358,12 @@ private:
     std::unique_ptr< cone_slicer > _edge_slicer;     // T( X, Y, X' ), free: X, Y
     std::unique_ptr< cone_slicer > _two_step_slicer; // T( X, Y1, X° ) /\ T( X°, Y2, X' ), free: X, Y1, Y2
 
+    // The invariant constraints of the system as constraints of the slicers
+    // (on both copies for two steps): the slicers get the relation without
+    // them, which is total, as their cone argument requires.
+    cnf_formula _edge_slice_constraints;
+    cnf_formula _two_step_slice_constraints;
+
     // The solver which answered the last edge (index 0) or two-step (index 1)
     // query, and its slice (nullptr for the full solver).
     solver* _answering[ 2 ] = { nullptr, nullptr };
