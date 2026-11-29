@@ -18,7 +18,10 @@ namespace
 {
 
 constexpr const char* help_content =
-    "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] [--no-slice] [--slice-min=<clauses>] [--signals] [--diff-signals] [--families] [--bmc=<levels>] <input.aig>";
+    "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] [--no-slice]\n"
+    "              [--slice-min=<clauses>] [--signals] [--diff-signals] [--bit-pairs] [--lazy-pairs[=<n>]]\n"
+    "              [--families] [--bmc=<levels>] [--init-steps=<steps>] [--rel-ind] [--root-slack]\n"
+    "              [--partial-target] [--debug-families] <input.aig>";
 
 std::string format_witness( const transition_system& sys, const verifier::result_t& counterexample,
                             const std::vector< literal >& initial_state )
