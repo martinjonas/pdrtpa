@@ -378,6 +378,7 @@ private:
         long families_blocked = 0;
         long bmc_queries = 0;
         long family_arrows = 0;
+        long completion_splits = 0;
         long pairs_activated = 0;
         long family_transfers = 0;
         double bmc_time = 0;
@@ -614,7 +615,20 @@ private:
     void setup_pair_groups();
     void note_arrow( std::span< const literal > c, std::span< const literal > d, std::span< const literal > p );
     void activate_pair_group( int g );
-    [[nodiscard]] bool family_arrow( const proof_obligation& po );
+    [[nodiscard]] bool family_arrow( std::span< const literal > s_full, std::span< const literal > t_full, int po_level );
+
+    // Blocking of an obligation that s does not reach t (see the .cpp).
+    // Words known partially in s or t are completed on at most this many
+    // unknown bits, covering the obligation by one arrow per completion.
+    static constexpr long max_completion_bits = 3;
+    void block_obligation( std::span< const literal > s, std::span< const literal > t, int level );
+    [[nodiscard]] auto word_completions( std::span< const literal > s, std::span< const literal > t ) const
+        -> std::optional< std::vector< std::pair< std::vector< literal >, std::vector< literal > > > >;
+    [[nodiscard]] bool covers_any( std::span< const arrow > arrows, std::span< const literal > s,
+                                   std::span< const literal > t ) const;
+    std::optional< arrow > bmc_relational_arrow( std::span< const literal > s, std::span< const literal > t, int level );
+    std::optional< arrow > block_complete_obligation( std::span< const literal > s, std::span< const literal > t,
+                                                      int level, bool requery = false );
     [[nodiscard]] std::vector< int > family_tag( std::span< const literal > p, int level ) const;
     void transfer_family_condition( const family_condition& condition, int level );
     bool learn_invariant( std::span< const literal > u );

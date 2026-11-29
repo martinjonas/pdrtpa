@@ -859,27 +859,143 @@ bool verifier::solve_obligation_impl( const proof_obligation& po )
     else if ( has_split_path( po ) )
         return true;
 
-    const auto p_full = signal_values( get_s( po ).literals(), get_t( po ).literals() );
+    block_obligation( get_s( po ).literals(), get_t( po ).literals(), po.level() );
+    return false;
+}
 
-    if ( _options.families )
+// The obligation (s, t) at the level is blocked (s does not reach t): block
+// arrows covering it. Signals compare words of s and t, and a word known
+// only partially (e.g. in a target restricted to the cone of the error, or
+// in a lifted middle point) leaves some of its signals undetermined even
+// with three-valued evaluation: if x' lacks its least significant bit, the
+// difference x' - x is one of two values. No single arrow over the values
+// of the signals then covers the obligation, so it is covered by one arrow
+// per completion of the unknown bits of such words, if there are few.
+void verifier::block_obligation( std::span< const literal > s, std::span< const literal > t, int level )
+{
+    const auto completions = word_completions( s, t );
+
+    if ( !completions.has_value() )
     {
-        if ( family_arrow( po ) )
-            return false;
+        block_complete_obligation( s, t, level );
+        return;
+    }
 
-        // Generalization reads the cores of the last (unsatisfiable) query.
-        [[maybe_unused]] const auto sat = has_middle_point( get_s( po ).literals(), get_t( po ).literals(), po.level(), p_full );
+    ++_stats.completion_splits;
+    auto covered = std::vector< arrow >{};
+
+    for ( const auto& [ si, ti ] : *completions )
+    {
+        if ( covers_any( covered, si, ti ) )
+            continue;
+
+        if ( auto a = block_complete_obligation( si, ti, level, true ); a.has_value() )
+            covered.push_back( std::move( *a ) );
+    }
+}
+
+// The completions of s and t on the unknown bits of words that are known
+// partially in both (a word absent from one of the cubes has no determined
+// signal, and its bits stay as they are). Nothing if there is no such bit,
+// or more than max_completion_bits of them.
+auto verifier::word_completions( std::span< const literal > s, std::span< const literal > t ) const
+    -> std::optional< std::vector< std::pair< std::vector< literal >, std::vector< literal > > > >
+{
+    const auto in = []( std::span< const literal > cube, variable var )
+    {
+        const auto it = std::ranges::lower_bound( cube, literal{ var, false }, cube_literal_lt );
+        return it != cube.end() && it->var() == var;
+    };
+
+    // Unknown bits, in s (false) or t (true).
+    auto unknown = std::vector< std::pair< bool, variable > >{};
+
+    for ( const auto& w : _signals.words() )
+    {
+        if ( w.bits.size() == 1 )
+            continue;
+
+        const auto known_s = std::ranges::count_if( w.bits, [ & ]( variable v ){ return in( s, v ); } );
+        const auto known_t = std::ranges::count_if( w.bits, [ & ]( variable v ){ return in( t, v ); } );
+        const auto n = static_cast< long >( w.bits.size() );
+
+        if ( ( known_s == n && known_t == n ) || known_s == 0 || known_t == 0 )
+            continue;
+
+        if ( 2 * n - known_s - known_t + static_cast< long >( unknown.size() ) > max_completion_bits )
+            return {};
+
+        for ( const auto v : w.bits )
+        {
+            if ( !in( s, v ) )
+                unknown.emplace_back( false, v );
+            if ( !in( t, v ) )
+                unknown.emplace_back( true, v );
+        }
+    }
+
+    if ( unknown.empty() )
+        return {};
+
+    auto result = std::vector< std::pair< std::vector< literal >, std::vector< literal > > >{};
+
+    for ( std::uint32_t m = 0; m < ( 1u << unknown.size() ); ++m )
+    {
+        auto si = std::vector< literal >( s.begin(), s.end() );
+        auto ti = std::vector< literal >( t.begin(), t.end() );
+
+        for ( std::size_t i = 0; i < unknown.size(); ++i )
+            insert_sorted( unknown[ i ].first ? ti : si, literal{ unknown[ i ].second, ( ( m >> i ) & 1u ) != 0 } );
+
+        result.emplace_back( std::move( si ), std::move( ti ) );
+    }
+
+    return result;
+}
+
+// Does one of the arrows block every pair of the complete cubes s and t?
+bool verifier::covers_any( std::span< const arrow > arrows, std::span< const literal > s,
+                           std::span< const literal > t ) const
+{
+    const auto values = signal_values( s, t );
+    const auto subset = []( const cube& a, std::span< const literal > b )
+    {
+        return std::ranges::all_of( a.literals(), [ & ]( literal l ){ return std::ranges::binary_search( b, l, cube_literal_lt ); } );
+    };
+
+    return std::ranges::any_of( arrows, [ & ]( const arrow& a )
+    {
+        return subset( a.c, s ) && subset( a.d, t ) && subset( a.p, values );
+    } );
+}
+
+// Block the obligation (s, t) at the level, which s does not reach, by a
+// generalized arrow, which is returned unless a family arrow blocked it.
+std::optional< arrow > verifier::block_complete_obligation( std::span< const literal > s_lits,
+                                                            std::span< const literal > t_lits, int level,
+                                                            bool requery )
+{
+    const auto p_full = signal_values( s_lits, t_lits );
+
+    if ( _options.families && family_arrow( s_lits, t_lits, level ) )
+        return {};
+
+    // Generalization reads the cores of the last (unsatisfiable) query.
+    if ( _options.families || requery )
+    {
+        [[maybe_unused]] const auto sat = has_middle_point( s_lits, t_lits, level, p_full );
         assert( !sat );
     }
 
     auto [ c_vec, d_vec, p_vec, block_at ] =
-        generalize_blocked_arrow( get_s( po ).literals(), get_t( po ).literals(), p_full, po.level() );
+        generalize_blocked_arrow( s_lits, t_lits, p_full, level );
 
     auto c = cube{ std::move( c_vec ), is_sorted };
     auto d = cube{ std::move( d_vec ), is_sorted };
     auto p = cube{ std::move( p_vec ), is_sorted };
 
-    logger::log_line_debug( "{}: c = {}", po.level(), c.to_string() );
-    logger::log_line_debug( "{}  d = {}", std::string( std::to_string( po.level() ).size(), ' '), d.to_string() );
+    logger::log_line_debug( "{}: c = {}", level, c.to_string() );
+    logger::log_line_debug( "{}  d = {}", std::string( std::to_string( level ).size(), ' '), d.to_string() );
 
     if ( !p.literals().empty() )
     {
@@ -889,8 +1005,10 @@ bool verifier::solve_obligation_impl( const proof_obligation& po )
             names += std::format( "{}{}{}", names.empty() ? "" : " ∧ ", lit.positive() ? "" : "¬",
                                   _signals.name( _sig_xx.offset( lit.var() ) ) );
 
-        logger::log_line_debug( "{}  p = {}", std::string( std::to_string( po.level() ).size(), ' '), names );
+        logger::log_line_debug( "{}  p = {}", std::string( std::to_string( level ).size(), ' '), names );
     }
+
+    auto result = arrow{ c, d, p };
 
     if ( !p.literals().empty() )
     {
@@ -904,7 +1022,7 @@ bool verifier::solve_obligation_impl( const proof_obligation& po )
     else
         block_arrow_at( std::move( c ), std::move( d ), std::move( p ), block_at );
 
-    return false;
+    return result;
 }
 
 // Shift the bits of the word in the cube by delta positions. Returns nothing
@@ -1428,89 +1546,34 @@ std::optional< bool > verifier::solve_by_unrolling( const proof_obligation& po )
         return true;
     }
 
-    // Prefer a relational arrow that is relative to the level below (two
-    // copies of the frames instead of the unrolling): the bits of words are
-    // replaced by the arithmetic signals of the pair, the other bits are
-    // kept, and the signals are reduced by cores and by dropping the least
-    // significant ones first. Such an arrow is an ordinary TPA arrow.
+    // A word known partially in s or t leaves some of its arithmetic signals
+    // undetermined: cover the obligation by an arrow per completion of the
+    // unknown bits (see block_obligation).
     if ( !_signals.empty() )
     {
-        using kind = relational_signals::kind;
-        const auto plain = [ & ]( literal l )
+        const auto completions = word_completions( s, t );
+
+        if ( !completions.has_value() )
+            return bmc_relational_arrow( s, t, po.level() ).has_value() ? std::optional< bool >{ false } : std::nullopt;
+
+        ++_stats.completion_splits;
+        auto covered = std::vector< arrow >{};
+
+        for ( const auto& [ si, ti ] : *completions )
         {
-            const auto type = _signals.get( _sig_xx.offset( l.var() ) ).type;
-            return type == kind::equality || type == kind::prefix;
-        };
-        const auto not_word_bit = [ & ]( literal l ){ return !_bit_position.contains( l.var().id() ); };
+            if ( covers_any( covered, si, ti ) )
+                continue;
 
-        const auto p_full = signal_values( s, t );
-        auto arithmetic = std::vector< literal >{};
-        auto cs = std::vector< literal >{};
-        auto ds = std::vector< literal >{};
-        std::ranges::copy_if( p_full, std::back_inserter( arithmetic ), [ & ]( literal l ){ return !plain( l ); } );
-        std::ranges::copy_if( s, std::back_inserter( cs ), not_word_bit );
-        std::ranges::copy_if( t, std::back_inserter( ds ), not_word_bit );
+            auto a = bmc_relational_arrow( si, ti, po.level() );
 
-        const auto relative = [ & ]( std::span< const literal > cc, std::span< const literal > dd,
-                                     std::span< const literal > pp )
-        {
-            ++_stats.bmc_generalization_queries;
-            return excludes_identity( cc, dd, pp ) && !has_edge( cc, dd, pp ) &&
-                   !has_middle_point( cc, dd, po.level(), pp );
-        };
 
-        if ( !arithmetic.empty() && excludes_identity( cs, ds, arithmetic ) && !has_edge( cs, ds, arithmetic ) &&
-             !has_middle_point( cs, ds, po.level(), arithmetic ) )
-        {
-            auto [ rc, rd, rp, rlevel ] = generalize_from_core( cs, ds, arithmetic, po.level() );
+            if ( !a.has_value() )
+                return {};
 
-            // Drop signals in chunks, least significant positions first.
-            auto order = rp;
-            std::ranges::stable_sort( order, std::greater{}, [ & ]( literal l )
-            {
-                return _signals.get( _sig_xx.offset( l.var() ) ).position;
-            } );
-
-            for ( std::size_t chunk = std::max< std::size_t >( 1, order.size() / 2 ), i = 0; i < order.size(); )
-            {
-                auto smaller = rp;
-                const auto stop = std::min( order.size(), i + chunk );
-
-                for ( auto j = i; j < stop; ++j )
-                    std::erase( smaller, order[ j ] );
-
-                if ( smaller.size() < rp.size() && relative( rc, rd, smaller ) )
-                {
-                    rp = std::move( smaller );
-                    i = stop;
-                }
-                else if ( chunk > 1 )
-                    chunk /= 2;
-                else
-                    i = stop;
-            }
-
-            for ( auto* side : { &rc, &rd } )
-            {
-                for ( std::size_t i = 0; i < side->size(); )
-                {
-                    auto smaller = *side;
-                    smaller.erase( smaller.begin() + static_cast< std::ptrdiff_t >( i ) );
-
-                    if ( side == &rc ? relative( smaller, rd, rp ) : relative( rc, smaller, rp ) )
-                        *side = std::move( smaller );
-                    else
-                        ++i;
-                }
-            }
-
-            ++_stats.relational_arrows;
-            logger::log_line_debug( "{}: relative arrow c = {}, d = {}", rlevel, cube{ rc, is_sorted }.to_string(),
-                                    cube{ rd, is_sorted }.to_string() );
-            block_arrow_at( cube{ std::move( rc ), is_sorted }, cube{ std::move( rd ), is_sorted },
-                            cube{ std::move( rp ), is_sorted }, rlevel );
-            return false;
+            covered.push_back( std::move( *a ) );
         }
+
+        return false;
     }
 
     // The level below lacks facts for the relational arrow: solve the
@@ -1519,20 +1582,108 @@ std::optional< bool > verifier::solve_by_unrolling( const proof_obligation& po )
     return {};
 }
 
+// Prefer a relational arrow that is relative to the level below (two
+// copies of the frames instead of the unrolling): the bits of words are
+// replaced by the arithmetic signals of the pair, the other bits are
+// kept, and the signals are reduced by cores and by dropping the least
+// significant ones first. Such an arrow is an ordinary TPA arrow.
+// Returns the blocked arrow, or nothing if the level below lacks the facts.
+std::optional< arrow > verifier::bmc_relational_arrow( std::span< const literal > s, std::span< const literal > t,
+                                                       int level )
+{
+    using kind = relational_signals::kind;
+    const auto plain = [ & ]( literal l )
+    {
+        const auto type = _signals.get( _sig_xx.offset( l.var() ) ).type;
+        return type == kind::equality || type == kind::prefix;
+    };
+    const auto not_word_bit = [ & ]( literal l ){ return !_bit_position.contains( l.var().id() ); };
+
+    const auto p_full = signal_values( s, t );
+    auto arithmetic = std::vector< literal >{};
+    auto cs = std::vector< literal >{};
+    auto ds = std::vector< literal >{};
+    std::ranges::copy_if( p_full, std::back_inserter( arithmetic ), [ & ]( literal l ){ return !plain( l ); } );
+    std::ranges::copy_if( s, std::back_inserter( cs ), not_word_bit );
+    std::ranges::copy_if( t, std::back_inserter( ds ), not_word_bit );
+
+    const auto relative = [ & ]( std::span< const literal > cc, std::span< const literal > dd,
+                                 std::span< const literal > pp )
+    {
+        ++_stats.bmc_generalization_queries;
+        return excludes_identity( cc, dd, pp ) && !has_edge( cc, dd, pp ) &&
+               !has_middle_point( cc, dd, level, pp );
+    };
+
+    if ( !arithmetic.empty() && excludes_identity( cs, ds, arithmetic ) && !has_edge( cs, ds, arithmetic ) &&
+         !has_middle_point( cs, ds, level, arithmetic ) )
+    {
+        auto [ rc, rd, rp, rlevel ] = generalize_from_core( cs, ds, arithmetic, level );
+
+        // Drop signals in chunks, least significant positions first.
+        auto order = rp;
+        std::ranges::stable_sort( order, std::greater{}, [ & ]( literal l )
+        {
+            return _signals.get( _sig_xx.offset( l.var() ) ).position;
+        } );
+
+        for ( std::size_t chunk = std::max< std::size_t >( 1, order.size() / 2 ), i = 0; i < order.size(); )
+        {
+            auto smaller = rp;
+            const auto stop = std::min( order.size(), i + chunk );
+
+            for ( auto j = i; j < stop; ++j )
+                std::erase( smaller, order[ j ] );
+
+            if ( smaller.size() < rp.size() && relative( rc, rd, smaller ) )
+            {
+                rp = std::move( smaller );
+                i = stop;
+            }
+            else if ( chunk > 1 )
+                chunk /= 2;
+            else
+                i = stop;
+        }
+
+        for ( auto* side : { &rc, &rd } )
+        {
+            for ( std::size_t i = 0; i < side->size(); )
+            {
+                auto smaller = *side;
+                smaller.erase( smaller.begin() + static_cast< std::ptrdiff_t >( i ) );
+
+                if ( side == &rc ? relative( smaller, rd, rp ) : relative( rc, smaller, rp ) )
+                    *side = std::move( smaller );
+                else
+                    ++i;
+            }
+        }
+
+        ++_stats.relational_arrows;
+        logger::log_line_debug( "{}: relative arrow c = {}, d = {}", rlevel, cube{ rc, is_sorted }.to_string(),
+                                cube{ rd, is_sorted }.to_string() );
+        auto result = arrow{ cube{ rc, is_sorted }, cube{ rd, is_sorted }, cube{ rp, is_sorted } };
+        block_arrow_at( cube{ std::move( rc ), is_sorted }, cube{ std::move( rd ), is_sorted },
+                        cube{ std::move( rp ), is_sorted }, rlevel );
+        return result;
+    }
+
+    return {};
+}
+
 // Block the obligation (s, t) by a family of its level that did not hold on
 // its own but which the pair violates: the arrow ( s, t, p ) holds (s does not
 // reach t at all), and generalizing it from cores keeps the relation p while
 // c and d become the condition under which it holds (e.g. validity of the
 // states). Returns false if no family applies.
-bool verifier::family_arrow( const proof_obligation& po )
+bool verifier::family_arrow( std::span< const literal > s_full, std::span< const literal > t_full, int po_level )
 {
-    const auto it = _family_pool.find( po.level() );
+    const auto it = _family_pool.find( po_level );
 
-    if ( it == _family_pool.end() || po.level() < 1 )
+    if ( it == _family_pool.end() || po_level < 1 )
         return false;
 
-    const auto& s_full = get_s( po ).literals();
-    const auto& t_full = get_t( po ).literals();
     const auto p_full = signal_values( s_full, t_full );
     auto tries = 0;
 
@@ -1557,10 +1708,10 @@ bool verifier::family_arrow( const proof_obligation& po )
         if ( ++tries > 4 )
             break;
 
-        if ( !excludes_identity( s, t, p ) || has_edge( s, t, p ) || has_middle_point( s, t, po.level(), p ) )
+        if ( !excludes_identity( s, t, p ) || has_edge( s, t, p ) || has_middle_point( s, t, po_level, p ) )
             continue;
 
-        auto [ c, d, gp, level ] = generalize_from_core( s, t, p, po.level() );
+        auto [ c, d, gp, level ] = generalize_from_core( s, t, p, po_level );
 
         ++_stats.family_arrows;
         logger::log_line_debug( "{}: family arrow c = {}, d = {}", level, cube{ c, is_sorted }.to_string(),
@@ -3303,6 +3454,7 @@ void verifier::log_stats() const
                                _stats.lifted_literals, _stats.lifted_hits );
     logger::log_line_loud( "Family arrows: {} ({} transferred), invariant: {} lemmas of {} tries", _stats.family_arrows,
                            _stats.family_transfers, _stats.invariant_lemmas, _stats.invariant_tries );
+    logger::log_line_loud( "Completion splits: {}", _stats.completion_splits );
 }
 
 // Returns true if the system has been proven safe by finding an invariant.
