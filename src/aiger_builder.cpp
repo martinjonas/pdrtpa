@@ -243,10 +243,14 @@ cnf_formula clausify_subgraph( const context& ctx, std::unordered_set< aiger_lit
 
 // The literals of the invariant constraints that are not constant (a
 // constraint that is constantly false makes the error unreachable, see
-// build_error).
+// build_error). None if the error literal is constantly false: the error is
+// unreachable, and the cone of influence is empty (see determine_coi).
 std::vector< aiger_literal > undecided_constraints( const aiger_info& aiger )
 {
     auto result = std::vector< aiger_literal >{};
+
+    if ( is_false( aiger, get_error_literal( aiger ) ) )
+        return result;
 
     for ( auto i = 0u; i < aiger.aig->num_constraints; ++i )
         if ( const auto lit = aiger.aig->constraints[ i ].lit; !is_decided( aiger, lit ) )
