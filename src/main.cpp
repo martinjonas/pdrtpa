@@ -6,6 +6,7 @@
 #include "aiger_builder.hpp"
 #include "verifier.hpp"
 #include "simplifier.hpp"
+#include "preprocess.hpp"
 #include <print>
 #include <string>
 #include <optional>
@@ -21,7 +22,7 @@ constexpr const char* help_content =
     "Usage: pdrtpa [-v | --verbose] [-d | --debug] [-s<seed>] [--no-lift] [--no-cache] [--no-slice]\n"
     "              [--slice-min=<clauses>] [--signals] [--diff-signals] [--bit-pairs] [--lazy-pairs[=<n>]]\n"
     "              [--families] [--bmc=<levels>] [--init-steps=<steps>] [--rel-ind] [--root-slack]\n"
-    "              [--partial-target] [--debug-families] <input.aig>";
+    "              [--partial-target] [--preprocess] [--debug-families] <input.aig>";
 
 std::string format_witness( const transition_system& sys, const verifier::result_t& counterexample,
                             const std::vector< literal >& initial_state )
@@ -112,6 +113,8 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
     auto input_path = std::optional< std::string >{};
     auto seed_string = std::optional< std::string >{};
     auto options = verifier_options{};
+    auto preprocessing = false;
+    auto preprocess_opts = preprocess_options{};
 
     for ( int i = 1; i < argc; ++i )
     {
@@ -180,6 +183,15 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
             {
                 options.relative_induction = true;
             }
+            else if ( arg == "--preprocess" || arg.starts_with( "--preprocess=" ) )
+            {
+                preprocessing = true;
+                // --preprocess=scorr or --preprocess=frts: only that pass.
+                if ( arg == "--preprocess=scorr" )
+                    preprocess_opts.frts = false;
+                if ( arg == "--preprocess=frts" )
+                    preprocess_opts.scorr = false;
+            }
             else if ( arg == "--partial-target" )
             {
                 options.partial_target = true;
@@ -242,6 +254,14 @@ int main( int argc, char** argv ) // NOLINT: Don't care about bad_alloc's here.
     }
 
     logger::log_line_loud( "OK" );
+
+    if ( preprocessing )
+    {
+        logger::log_loud( "Preprocessing (scorr, frts)... " );
+        const auto stats = preprocess( *aig, preprocess_opts );
+        logger::log_line_loud( "OK ({})", stats.to_string() );
+    }
+
     logger::log_loud( "Building the transition system... " );
 
     auto store = variable_store{};
